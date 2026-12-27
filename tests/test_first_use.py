@@ -76,6 +76,11 @@ def why(project: Path) -> str:
             '{"packageManager": "pnpm@9.1.0"}',
             'only pnpm-lock.yaml says which versions you get. Write it with "pnpm install --lock',
         ),
+        (
+            "package.json",
+            '{"packageManager": "bun@1.3.0"}',
+            'bun.lock says which versions you get. Write it with "bun install --lockfile-only"',
+        ),
         ("package.json", '{"name": ', "package.json cannot be read: "),
         ("Cargo.toml", "", "Cargo.toml has no lockfile, and only Cargo.lock says which versions"),
         ("composer.json", "{}", '"composer update --no-install"'),
@@ -88,11 +93,21 @@ def test_a_project_without_a_lockfile(file: str, text: str, said: str, tmp_path:
     assert "no supported manifest" not in note
 
 
-def test_bun(tmp_path: Path) -> None:
+def test_the_old_lockfile_of_bun(tmp_path: Path) -> None:
     (tmp_path / "package.json").write_text("{}")
-    (tmp_path / "bun.lock").write_text("{}")
-    assert "does not read bun.lock yet" in why(tmp_path)
-    assert '"bun install --yarn --ignore-scripts"' in why(tmp_path)
+    (tmp_path / "bun.lockb").write_bytes(b"\0")
+    assert "bun.lockb is the old lockfile of Bun, and it is not text." in why(tmp_path)
+    assert '"bun install --save-text-lockfile --frozen-lockfile --lockfile-only"' in why(tmp_path)
+
+
+@pytest.mark.parametrize("option", ["--fix-plan", "--json"])
+def test_a_folder_after_an_option(
+    option: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--fix-plan ./my-app`` took the folder for the file to write the diff to."""
+    (tmp_path / "Cargo.toml").write_text("")
+    assert main([option, str(tmp_path)]) == 2
+    assert "Cargo.toml has no lockfile" in capsys.readouterr().err
 
 
 def test_the_lockfile_is_further_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,7 +120,93 @@ def test_the_lockfile_is_further_up(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     (tmp_path / ".git").mkdir()
     up = Path("..") / ".."
     assert f"its lockfile is in {tmp_path.resolve()}" in why(Path())
-    assert why(Path()).endswith(f'Run "depquiet --path {up}".')
+    assert why(Path()).endswith(f". Scan it there: depquiet --path {up}")
+
+
+@pytest.mark.parametrize("folder", ["project", "my project"])
+def test_the_lockfile_is_in_another_drive(
+    folder: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows there is no way from D: to C: without its letter."""
+
+    def relpath(*_: object) -> str:
+        raise ValueError("path is on mount 'C:', start on mount 'D:'")
+
+    web = tmp_path / folder / "web"
+    web.mkdir(parents=True)
+    (web / "package.json").write_text("{}")
+    (web.parent / "bun.lock").write_text("{}")
+    (web.parent / ".git").mkdir()
+    monkeypatch.setattr("os.path.relpath", relpath)
+    way = f'"{web.parent.resolve()}"' if " " in folder else str(web.parent.resolve())
+    assert why(web).endswith(f"depquiet --path {way}")
+
+
+@pytest.mark.parametrize(
+    ("file", "text", "said"),
+    [
+        ("package.json", '{"dependencies": {"a": "1"}}', "package.json has no lockfile"),
+        ("package.json", '{"scripts": {"a": "b"}}', ""),  # it asks for nothing
+        ("package.json", '{"dependencies": ', ""),
+        (
+            "Cargo.toml",
+            '[package]\nname = "a"\n[dependencies]\nb = "1"\n',
+            "Cargo.toml has no lock",
+        ),
+        ("Cargo.toml", '[workspace.dependencies]\nb = "1"\n', "Cargo.toml has no lockfile"),
+        ("Cargo.toml", '[package]\nname = "dependencies"\n', ""),
+        ("composer.json", '{"require": {"acme/b": "^1.0"}}', "composer.json has no lockfile"),
+        ("composer.json", '{"require": {"php": "^8.1"}}', ""),
+        ("Gemfile", 'source "https://rubygems.org"\ngem "rack"\n', "Gemfile has no lockfile"),
+        ("pubspec.yaml", "dependencies:\n  http: ^1.0.0\n", "pubspec.yaml has no lockfile"),
+        ("pubspec.yaml", "dependencies:\n", ""),
+    ],
+)
+def test_next_to_a_lockfile_what_has_none_is_not_clean(
+    file: str, text: str, said: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A requirements.txt and a package.json without a lockfile: "No vulnerabilities found"."""
+    (tmp_path / file).write_text(text)
+    (tmp_path / "requirements.txt").write_text("acme==1.0\n")
+    monkeypatch.setattr(engine, "_run_scanner", lambda pm, *_, **__: ([], pm, "", True))
+    monkeypatch.setattr(engine.malware, "unreported", lambda *_: [])
+    result = engine.scan(tmp_path)
+    assert result.scanned
+    assert result.partial is bool(said)
+    assert (f"Not scanned: {said}" in result.note) if said else (result.note == "")
+    assert not engine.scan(tmp_path, scanner="pip").partial  # it was asked for that only
+
+
+@pytest.mark.parametrize(
+    ("read", "also"), [("package-lock.json", "bun.lock"), ("pnpm-lock.yaml", "yarn.lock")]
+)
+def test_two_lockfiles_of_the_same_project(
+    read: str, also: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """npm audit reads its own, and the project may install from the other one."""
+    monkeypatch.setattr(engine, "_run_scanner", lambda pm, *_, **__: ([], pm, "", True))
+    (tmp_path / "package.json").write_text('{"dependencies": {"a": "1"}}')
+    for name in (read, also):
+        (tmp_path / name).write_text("{}" if name.endswith("json") else "")
+    note = engine.scan(tmp_path, skip_epss=True).note
+    assert f"Not scanned: {also}. There is a {read} too, and only that one was read." in note
+    # Without npm, OSV.dev was asked about every lockfile.
+    monkeypatch.setattr(engine, "_run_scanner", lambda pm, *_, **__: ([], "osv", "", True))
+    assert "Not scanned" not in engine.scan(tmp_path, skip_epss=True).note
+
+
+def test_next_to_a_lockfile_the_one_of_a_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine, "_run_scanner", lambda pm, *_, **__: ([], pm, "", True))
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "requirements.txt").write_text("acme==1.0\n")
+    (web / "package.json").write_text('{"dependencies": {"a": "1"}}')
+    (tmp_path / "bun.lock").write_text("")
+    (tmp_path / ".git").mkdir()
+    note = engine.scan(web, skip_epss=True).note
+    assert f"package.json is here, and its lockfile is in {tmp_path.resolve()}." in note
 
 
 # ------------------------------------------------------------------- the documentation
