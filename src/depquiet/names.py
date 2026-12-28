@@ -217,7 +217,7 @@ class Report:
     @property
     def found(self) -> bool:
         found = (self.held, self.asks, self.says, self.parts, self.bare, self.taken, self.pulled)
-        return any(found) or bool(self.brings or self.hub.nobodys)
+        return any(found) or bool(self.brings or self.hub.nobodys or self.hub.later)
 
     @property
     def holders(self) -> list[Holder]:
@@ -239,7 +239,12 @@ class Report:
     @property
     def complete(self) -> bool:
         lost = self.unknown or self.unread or self.undated or self.unlisted or self.hub.unknown
-        return not lost and bool(self.files)
+        return not lost and self.looked
+
+    @property
+    def looked(self) -> bool:
+        """Whether there was something to look at. It may be the wrong folder."""
+        return bool(self.files or self.names or self.npm_names or self.hub.asked)
 
     def to_dict(self) -> dict[str, Any]:
         def missing(m: Missing) -> dict[str, Any]:
@@ -316,9 +321,11 @@ class Report:
                 {"name": n.name, "where": list(n.where), "leads_to": n.now}
                 for n in self.hub.nobodys
             ],
+            "github_accounts_made_later": [one.to_dict() for one in self.hub.later],
             "github_repositories_moved": self.hub.moved,
             "github_repositories_not_there": self.hub.lost,
             "github_not_checked": self.hub.unknown,
+            "github_dates_not_known": len(self.hub.dateless),
             "github_repositories_asked": self.hub.asked,
             "not_published_yet": [asked(a) for a in self.new],
             "kept_by_npm": self.kept,
@@ -684,7 +691,8 @@ def read(path: Path, *, exclude: Sequence[str] = (), accept: Sequence[str] = ())
     asks = npmnames.asks(path)
     asked = _AskedNpm(asks, said_npm, shown, {name for npm, name in runs if npm}, set(accept))
     _ask_npm(asked, history, report)
-    report.hub = repositories.find(path, exclude, accept)
+    report.hub = repositories.find(path, exclude, accept, history)
+    report.undated += report.hub.undated
     fine = {*accept, *(pep503(name) for name in accept)}
     report.new = [a for a in report.new if a.missing.name not in fine]
     report.short = history.start is not None and history.short
@@ -972,6 +980,11 @@ def _look_up(report: Report) -> None:
 
 # ------------------------------------------------------------------- the words
 
+SAME_PEOPLE = (
+    "Whoever has one of these accounts decides what is at that address. It can be the same people, "
+    "who keep their old name so that nobody else gets it, and that cannot be seen from outside."
+)
+
 
 def _some(items: Sequence[str], shown: int = 6) -> str:
     more = f" and {len(items) - shown} more" if len(items) > shown else ""
@@ -1052,6 +1065,35 @@ def _taken_lines(late: taken.Taken) -> Iterator[str]:
     if late.makes:
         text += " Your project makes a package with that name."
     yield from _wrap(f"{text} {late.why}".rstrip())
+
+
+def _later_lines(one: repositories.Later, shown: int = 6) -> Iterator[str]:
+    yield from _wrap(f"{one.name}  {_some(one.where, shown)}", 2)
+    owner, _, repo = one.name.partition("/")
+    day = one.account.day
+    when = f"on {_day(day)}" if one.account.exact else f"in {day:%B %Y} or later"
+    text = f"The account {owner} was made {when}"
+    if one.repository and one.repository.day.date() == day.date():
+        text += ", and the repository on the same day. It is not what was there before."
+    elif one.repository:
+        text += f", and the repository on {_day(one.repository.day)}. "
+        text += "It is not what was there before."
+    elif one.now:
+        text += f". GitHub sends the address to {one.now} until they make a repository called "
+        text += f"{repo}."
+    elif one.now is None:
+        text += ". GitHub did not say where the address leads."
+    else:
+        text += f". It has no repository called {repo}, and they can make it."
+    yield from _wrap(text)
+
+
+def _dateless_lines(accounts: Sequence[str], files: str) -> Iterator[str]:
+    yield from _wrap(
+        "GitHub did not say when it made some of the accounts, so it is not known whether these "
+        f"are newer than {files}: {_some(accounts)}. Is your token still good?",
+        0,
+    )
 
 
 def _holder_lines(holder: Holder) -> Iterator[str]:
@@ -1156,6 +1198,16 @@ def lines(report: Report) -> Iterator[str]:
             0,
         )
         yield ""
+    if report.hub.later:
+        yield "Your files had these addresses of GitHub before somebody made the account:"
+        for newer in report.hub.later:
+            yield from _later_lines(newer)
+        yield from _wrap(
+            f"{SAME_PEOPLE} Write the new address, with a commit after it, or take it out. If you "
+            "know whose the account is, use --accept.",
+            0,
+        )
+        yield ""
     if report.parts:
         yield "npm installs these by itself with your packages, and it does not have them:"
         by: dict[tuple[str, ...], list[str]] = defaultdict(list)
@@ -1234,8 +1286,15 @@ def lines(report: Report) -> Iterator[str]:
             yield from _wrap(f"{on} would not give these to anybody: {shown}.", 0)
     asked_npm = f" and npm about {report.npm_names}" if report.npm_names else ""
     if not report.files:
-        yield "No requirements here (pyproject.toml, requirements.txt, setup.cfg, setup.py,"
-        yield "package.json): this is only about the install commands."
+        text = "No requirements here (pyproject.toml, requirements.txt, setup.cfg, setup.py, "
+        text += "package.json)"
+        rest = "install commands" + " and addresses of GitHub" * bool(report.hub.asked)
+        yield from _wrap(
+            f"{text}: this is only about the {rest}."
+            if report.looked
+            else f"{text}, no install commands and no addresses of GitHub. Is it the right folder?",
+            0,
+        )
     elif not report.found and report.complete:
         both = "PyPI and npm have" if asked_npm else "PyPI has"
         yield f"{both} every {'other ' if report.new else ''}name that this project asks for."
@@ -1301,6 +1360,8 @@ def lines(report: Report) -> Iterator[str]:
         yield from _wrap(
             f"NOT CHECKED, because GitHub did not answer: {_some(report.hub.unknown)}.", 0
         )
+    if report.hub.dateless and report.hub.token:
+        yield from _dateless_lines(report.hub.dateless, "your files")
     if report.scopes:
         yield from _wrap(
             f"This project has packages of {_some(report.scopes, 3)}. To see who has their names "
