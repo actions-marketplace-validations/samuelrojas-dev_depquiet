@@ -49,11 +49,11 @@ jobs:
             repository: PostHog/posthog
             commit: 77c260eac93b9a914b66a9be450417e7861788b9
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           path: depquiet
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ matrix.repository }}
           ref: ${{ matrix.commit }}
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: depquiet Action
