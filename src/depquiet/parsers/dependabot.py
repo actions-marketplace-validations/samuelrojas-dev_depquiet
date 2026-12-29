@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from depquiet import malware
 from depquiet.models import Severity, Vulnerability, short_title
 
 # Map GitHub ecosystem names to depquiet package-manager names
@@ -63,6 +64,8 @@ class DependabotParser:
             dep = alert.get("dependency", {})
             pkg_info = dep.get("package", {})
             pkg_name = pkg_info.get("name", "")
+            if not pkg_name:
+                continue  # not an alert this parser can place
             scope = dep.get("scope", "runtime")
             is_dev = scope == "development"
 
@@ -70,8 +73,8 @@ class DependabotParser:
             advisory = alert.get("security_advisory", {})
             cve_id = advisory.get("cve_id") or advisory.get("ghsa_id", "")
             summary = advisory.get("summary", "")
-            severity_str = advisory.get("severity", "moderate")
-            severity = Severity.from_str(severity_str)
+            measured = Severity.parse(advisory.get("severity"))
+            severity = measured or Severity.MODERATE
 
             # Extract fix version
             sec_vuln = alert.get("security_vulnerability", {})
@@ -95,11 +98,17 @@ class DependabotParser:
                     package=pkg_name,
                     version=vuln_range,
                     severity=severity,
+                    severity_known=measured is not None,
                     title=short_title(summary) if summary else cve_id,
                     url=url,
                     fix_version=fix_version,
                     is_direct=True,
                     is_dev=is_dev,
+                    aliases=[g for g in [advisory.get("ghsa_id") or ""] if g and g != cve_id],
+                    malware=malware.marked(
+                        [cve_id],
+                        [c["cwe_id"] for c in advisory.get("cwes") or [] if "cwe_id" in c],
+                    ),
                 )
             )
 

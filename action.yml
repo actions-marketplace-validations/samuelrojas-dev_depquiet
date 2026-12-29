@@ -1,5 +1,5 @@
-name: "depquiet — Vulnerability Alert Triage"
-description: "Triage pip-audit, uv audit and npm audit alerts: drop those that only reach dev tooling, and check if each fix installs."
+name: "depquiet — Verified Dependency Fix Plans"
+description: "Opens the security-fix pull request Dependabot says it cannot, verified with uv, Poetry or npm."
 author: "Samuel Rojas"
 
 branding:
@@ -103,18 +103,46 @@ inputs:
     description: "uv projects: ask uv's resolver whether each fix installs, and what blocks it (true/false). Runs uv lock, which can execute build hooks: only for trusted code, not pull_request_target or forks with secrets."
     required: false
     default: "false"
+  fix-evidence:
+    description: "Python alerts: read the files each advisory's fix commit changed and say whether the project's imports load that code (true/false). Evidence only: no alert is filtered. Also adds the table to the fix pull request and the dashboard. On a uv project without a .venv, depquiet syncs a temporary one from uv.lock, which can run build hooks (trusted code only, like check-fixes)."
+    required: false
+    default: "false"
+  range-check:
+    description: "Report releases an advisory's version range leaves out that still have the code its fix removes, which scanners reading that advisory report clean (true/false). Reads Python environments and lockfiles, Cargo.lock, go.mod, composer.lock, Gemfile.lock and package-lock.json. Evidence only: it never filters an alert or changes the exit code. With sarif, the findings are code scanning alerts on the lockfile. Nothing is installed or run: releases are read from registry archives."
+    required: false
+    default: "false"
+  dependabot-check:
+    description: "Say which fixable alerts already have an open Dependabot pull request, which have none, and whether Dependabot's version updates look stalled: scheduled in .github/dependabot.yml, yet no pull request for that ecosystem in weeks (true/false). Read-only: uses the workflow token to search the repository's pull requests. Shown in the job summary and the JSON report."
+    required: false
+    default: "false"
   install-pip-audit:
     description: "Install pip-audit so Python projects are audited (set false if your workflow installs it, or to use uv audit)"
     required: false
     default: "true"
   fix-pr:
-    description: "uv and Poetry projects: open (or update) one pull request with every fix that the project's resolver confirms installs together: requirement changes in pyproject.toml/uv.toml plus the lock file (true/false). Skipped on pull_request events. Needs contents: write and pull-requests: write. Runs uv lock or poetry update --lock: trusted code only."
+    description: "uv, Poetry and npm projects: open (or update) one pull request with every fix that the project's resolver confirms installs together: requirement changes in pyproject.toml/uv.toml or package.json (requirements and scoped overrides) plus the lock file (true/false). Skipped on pull_request events. Needs contents: write and pull-requests: write. Runs uv lock or poetry update --lock (trusted code only), or npm update --package-lock-only --ignore-scripts."
     required: false
     default: "false"
+  fix-pr-include-filtered:
+    description: "With fix-pr: also fix the alerts depquiet filtered (development-only, test-only, ...), so Dependabot closes them too (true/false). The pull request lists them like the others."
+    required: false
+    default: "false"
+  fix-pr-raise-python-floor:
+    description: "With fix-pr: when a fix needs a newer Python than requires-python, raise requires-python in the pull request to what the fix needs (true/false). Drops support for the older Python versions: fine for an application, a breaking change for a published library. Without it, the pull request lists those fixes under Not included."
+    required: false
+    default: "false"
+  fix-pr-test:
+    description: "With fix-pr, on a uv project: a command to run against the plan before the pull request is opened, such as \"pytest -x\" or \"mypy\". depquiet runs it on a copy without the plan and with it; a fix that breaks it is left out of the pull request with the failing output, and the rest go in. When the command fails and no single fix is to blame, no pull request is made. Runs your project's code, like your test job does."
+    required: false
+    default: ""
   fix-pr-branch:
-    description: "Branch for the fix pull request. It is force-pushed on every run: do not commit to it by hand."
+    description: "Branch for the fix pull request. Each run replaces it, unless its last commit is someone else's: then the run leaves the branch and its pull request alone."
     required: false
     default: "depquiet/security-fixes"
+  dashboard:
+    description: "Keep one issue, \"depquiet: dependency alerts\", that gives every vulnerable package a state and what to do: fixed in the fix pull request, held back by another package (and which), needs a change in your project (with the verified option), no fixed version reported, or deprioritized (never dismissed) (true/false). Updated on every run; skipped on pull_request events. Needs issues: write. Built from depquiet's own scan: a workflow token cannot read Dependabot's alerts."
+    required: false
+    default: "false"
   fix-pr-token:
     description: "Token that pushes the branch and opens the pull request. With the default GITHUB_TOKEN, GitHub does not start your CI workflows on that pull request: pass a personal access token or GitHub App token to have them run."
     required: false
@@ -133,6 +161,12 @@ outputs:
   review:
     description: "Number of vulnerabilities that need review"
     value: ${{ steps.run.outputs.review }}
+  malware:
+    description: "Number of alerts, among those that need action, for releases that are known malware"
+    value: ${{ steps.run.outputs.malware }}
+  not-checked:
+    description: "Number of locked packages with no release to compare with their advisories (a fork, a branch, a commit)"
+    value: ${{ steps.run.outputs.not_checked }}
   sarif-file:
     description: "Path to SARIF file (if generated)"
     value: ${{ steps.run.outputs.sarif_file }}
@@ -145,6 +179,9 @@ outputs:
   diff-fixed:
     description: "Number of fixed findings in diff (when diff-base is set)"
     value: ${{ steps.diff.outputs.fixed }}
+  dashboard-url:
+    description: "URL of the dashboard issue (when dashboard updated or opened one)"
+    value: ${{ steps.dashboard.outputs.url }}
   fix-pr-url:
     description: "URL of the fix pull request (when fix-pr opened or updated one)"
     value: ${{ steps.fixpr.outputs.url }}
@@ -163,6 +200,8 @@ runs:
         INPUT_INSTALL_PIP_AUDIT: ${{ inputs.install-pip-audit }}
         INPUT_CHECK_FIXES: ${{ inputs.check-fixes }}
         INPUT_FIX_PR: ${{ inputs.fix-pr }}
+        INPUT_FIX_EVIDENCE: ${{ inputs.fix-evidence }}
+        INPUT_RANGE_CHECK: ${{ inputs.range-check }}
         INPUT_PATH: ${{ inputs.path }}
       # Install the action's own code, so @v0.35.0 runs 0.35.0 and a fresh
       # tag works before PyPI's index lists it. pip-audit is depquiet's
@@ -176,7 +215,7 @@ runs:
         if [ "$INPUT_INSTALL_PIP_AUDIT" = "true" ]; then
           python -m pip install --disable-pip-version-check pip-audit==2.10.1
         fi
-        if { [ "$INPUT_CHECK_FIXES" = "true" ] || [ "$INPUT_FIX_PR" = "true" ]; } && ! command -v uv >/dev/null 2>&1; then
+        if { [ "$INPUT_CHECK_FIXES" = "true" ] || [ "$INPUT_FIX_PR" = "true" ] || [ "$INPUT_FIX_EVIDENCE" = "true" ] || [ "$INPUT_RANGE_CHECK" = "true" ]; } && ! command -v uv >/dev/null 2>&1; then
           python -m pip install --disable-pip-version-check uv==0.13.8
         fi
         # A Poetry project's fixes are verified with Poetry's own resolver.
@@ -212,6 +251,16 @@ runs:
         INPUT_VEX: ${{ inputs.vex }}
         INPUT_CHECK_FIXES: ${{ inputs.check-fixes }}
         INPUT_FIX_PR: ${{ inputs.fix-pr }}
+        INPUT_FIX_PR_RAISE_PYTHON_FLOOR: ${{ inputs.fix-pr-raise-python-floor }}
+        INPUT_FIX_PR_INCLUDE_FILTERED: ${{ inputs.fix-pr-include-filtered }}
+        INPUT_FIX_PR_TEST: ${{ inputs.fix-pr-test }}
+        INPUT_FIX_EVIDENCE: ${{ inputs.fix-evidence }}
+        INPUT_RANGE_CHECK: ${{ inputs.range-check }}
+        INPUT_DEPENDABOT_CHECK: ${{ inputs.dependabot-check }}
+        # Raises GitHub's API limit for --fix-evidence's commit lookups and lets
+        # --dependabot-check search pull requests (read-only use).
+        DEPQUIET_GITHUB_TOKEN: ${{ github.token }}
+        INPUT_DASHBOARD: ${{ inputs.dashboard }}
       run: |
         SCAN_DIR=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/depquiet.XXXXXX")
         SCAN_FILE="$SCAN_DIR/scan.json"
@@ -223,6 +272,19 @@ runs:
 
         if [ "$INPUT_OFFLINE" = "true" ]; then
           ARGS+=(--offline)
+        fi
+
+        if [ "$INPUT_FIX_EVIDENCE" = "true" ]; then
+          # depquiet syncs a temporary environment from uv.lock when there is no .venv.
+          ARGS+=(--fix-evidence)
+        fi
+
+        if [ "$INPUT_RANGE_CHECK" = "true" ]; then
+          ARGS+=(--range-check)
+        fi
+
+        if [ "$INPUT_DEPENDABOT_CHECK" = "true" ]; then
+          ARGS+=(--dependabot-check)
         fi
 
         if [ -n "$INPUT_SCANNER" ]; then
@@ -305,7 +367,31 @@ runs:
               ;;
             *)
               ARGS+=(--fix-plan "$SCAN_DIR/fix-plan.diff" --apply --fix-plan-report "$SCAN_DIR/fix-pr.md")
+              if [ "$INPUT_FIX_PR_RAISE_PYTHON_FLOOR" = "true" ]; then
+                ARGS+=(--raise-python-floor)
+              fi
+              if [ "$INPUT_FIX_PR_INCLUDE_FILTERED" = "true" ]; then
+                ARGS+=(--fix-filtered)
+              fi
+              if [ -n "$INPUT_FIX_PR_TEST" ]; then
+                ARGS+=(--test "$INPUT_FIX_PR_TEST")
+              fi
               echo "fix_report=$SCAN_DIR/fix-pr.md" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+        fi
+
+        # The dashboard issue: written here, posted in a later step, which fills
+        # in the fix pull request's link once that step has opened it.
+        if [ "$INPUT_DASHBOARD" = "true" ]; then
+          case "${GITHUB_EVENT_NAME:-}" in
+            pull_request|pull_request_target)
+              echo "::notice::depquiet: the dashboard is skipped on pull request events."
+              ;;
+            *)
+              ARGS+=(--dashboard "$SCAN_DIR/dashboard.md")
+              export DEPQUIET_DASHBOARD_PR_PLACEHOLDER=1
+              echo "dashboard=$SCAN_DIR/dashboard.md" >> "$GITHUB_OUTPUT"
               ;;
           esac
         fi
@@ -334,6 +420,8 @@ runs:
             data = json.load(stream)
         for key in ("total", "filtered", "action", "review"):
             print("{}={}".format(key, data["summary"][key]))
+        print("malware={}".format(data["summary"].get("malware", 0)))
+        print("not_checked={}".format(len(data.get("not_checked") or [])))
         ' "$SCAN_FILE" >> "$GITHUB_OUTPUT"
         echo "scan_file=$SCAN_FILE" >> "$GITHUB_OUTPUT"
         if [ "$INPUT_ANNOTATIONS" = "true" ]; then
@@ -492,8 +580,8 @@ runs:
       run: |
         set -euo pipefail
         if [ ! -s "$FIX_REPORT" ]; then
-          if [ ! -f "$INPUT_PATH/uv.lock" ] && [ ! -f "$INPUT_PATH/poetry.lock" ]; then
-            echo "::warning::depquiet: fix-pr works on uv and Poetry projects, and $INPUT_PATH has no uv.lock or poetry.lock; no pull request."
+          if [ ! -f "$INPUT_PATH/uv.lock" ] && [ ! -f "$INPUT_PATH/poetry.lock" ] && [ ! -f "$INPUT_PATH/package-lock.json" ]; then
+            echo "::warning::depquiet: fix-pr works on uv, Poetry and npm projects, and $INPUT_PATH has no uv.lock, poetry.lock or package-lock.json; no pull request."
           else
             echo "depquiet: no fix that the resolver confirms installs; no pull request."
           fi
@@ -513,6 +601,7 @@ runs:
         # Only what the plan changes: requirement files and the lockfile.
         # ls-files, not "git add" with pathspecs: add fails when one matches nothing.
         git ls-files -z -m -- ':(glob)**/pyproject.toml' ':(glob)**/uv.toml' ':(glob)**/uv.lock' ':(glob)**/poetry.lock' \
+          ':(glob)**/package.json' ':(glob)**/package-lock.json' \
           | xargs -0 -r git add --
         if git diff --cached --quiet; then
           echo "depquiet: the plan changed no tracked file; no pull request."
@@ -524,9 +613,19 @@ runs:
           commit -q -m "$TITLE"
         # Push with the given token even when checkout left its own credentials.
         SERVER="${GITHUB_SERVER_URL:-https://github.com}"
-        git -c "http.${SERVER}/.extraheader=" push -q --force \
-          "${SERVER/https:\/\//https://x-access-token:${GH_TOKEN}@}/${GITHUB_REPOSITORY}.git" \
-          "HEAD:refs/heads/$BRANCH"
+        REMOTE="${SERVER/https:\/\//https://x-access-token:${GH_TOKEN}@}/${GITHUB_REPOSITORY}.git"
+        # The branch is depquiet's, and each run replaces it. If its last commit is not
+        # depquiet's, someone added work to the pull request: leave it alone.
+        BOT="41898282+github-actions[bot]@users.noreply.github.com"
+        if git -c "http.${SERVER}/.extraheader=" fetch -q --depth=1 "$REMOTE" "refs/heads/$BRANCH" 2>/dev/null; then
+          TIP="$(git log -1 --format='%ae%x09%s' FETCH_HEAD)"
+          if [ "$TIP" != "$BOT"$'\t'"$TITLE" ]; then
+            git reset -q --hard HEAD~1
+            echo "::warning::depquiet: $BRANCH has a commit depquiet did not make (${TIP#*$'\t'}), so this run leaves the branch and its pull request as they are. Merge or close that pull request, or delete the branch, and the next run opens a new one."
+            exit 0
+          fi
+        fi
+        git -c "http.${SERVER}/.extraheader=" push -q --force "$REMOTE" "HEAD:refs/heads/$BRANCH"
         # Leave the checkout as the workflow had it.
         git reset -q --hard HEAD~1
         EXISTING=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
@@ -542,9 +641,46 @@ runs:
         echo "url=$URL" >> "$GITHUB_OUTPUT"
         echo "depquiet: fix pull request: $URL"
 
+    - name: Update the dashboard issue
+      id: dashboard
+      if: always() && inputs.dashboard == 'true' && steps.run.outputs.dashboard != ''
+      shell: bash
+      env:
+        DASHBOARD: ${{ steps.run.outputs.dashboard }}
+        FIX_PR_URL: ${{ steps.fixpr.outputs.url }}
+        FIX_PR: ${{ inputs.fix-pr }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ ! -s "$DASHBOARD" ]; then
+          echo "::warning::depquiet: the scan did not finish, so the dashboard was not updated."
+          exit 0
+        fi
+        if [ -n "$FIX_PR_URL" ]; then
+          LINE="Pull request: $FIX_PR_URL"
+        elif [ "$FIX_PR" = "true" ]; then
+          LINE="The fix pull request was not opened on this run: see the job log."
+        else
+          LINE="Set \`fix-pr: \"true\"\` to have depquiet open this pull request."
+        fi
+        BODY="$(mktemp)"
+        PLACEHOLDER='{{DEPQUIET_FIX_PR_URL}}'
+        LINE="$LINE" PLACEHOLDER="$PLACEHOLDER" python3 -c 'import os, sys; t = open(sys.argv[1], encoding="utf-8").read(); open(sys.argv[2], "w", encoding="utf-8").write(t.replace(os.environ["PLACEHOLDER"], os.environ["LINE"]))' "$DASHBOARD" "$BODY"
+        TITLE="depquiet: dependency alerts"
+        NUMBER=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number,title --jq "map(select(.title == \"$TITLE\")) | .[0].number // empty")
+        if [ -n "$NUMBER" ]; then
+          gh issue edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$BODY" >/dev/null
+          URL=$(gh issue view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+        elif ! URL=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$BODY"); then
+          echo "::error::depquiet: could not open the dashboard issue. Check that the job has 'issues: write' and that the repository has issues enabled."
+          exit 2
+        fi
+        echo "url=$URL" >> "$GITHUB_OUTPUT"
+        echo "depquiet: dashboard: $URL"
+
     - name: Upload SARIF to GitHub
       if: inputs.sarif != '' && always()
-      uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ inputs.sarif }}
         category: depquiet

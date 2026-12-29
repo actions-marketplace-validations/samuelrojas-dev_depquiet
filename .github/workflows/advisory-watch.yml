@@ -1,0 +1,136 @@
+# Weekly: new advisories whose range leaves out releases that still lack the fix,
+# for PyPI (watch.py) and for crates.io, Go, Packagist, RubyGems, npm, Maven and NuGet
+# (ecosystems.py).
+# A run by hand with a large "days" (2200 reaches back to 2021) is a backfill of the study.
+#
+# Reads GitHub's reviewed advisories, the registries and the fix commits; downloads
+# wheels, crates and tagged files and reads them, never installs or runs them. Files
+# nothing: the findings go to the job summary and an artifact, to be checked by hand
+# before proposing a correction.
+name: advisory watch
+
+on:
+  schedule:
+    - cron: "17 13 * * 1"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Advisories published in the last N days"
+        default: "30"
+      ecosystems:
+        description: "Ecosystems for ecosystems.py, separated by spaces"
+        default: "crates.io Go Packagist RubyGems npm Maven NuGet"
+      resume_run:
+        description: "Id of a run that hit the time limit: picks up its partial findings and skips the PyPI watch"
+        default: ""
+      retry:
+        description: "With resume_run: study again the entries recorded with this result, e.g. 'fix in another repository'"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install depquiet from this commit
+        run: python -m pip install .
+      - name: Watch
+        if: ${{ !inputs.resume_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || '30' }}
+        run: |
+          python benchmarks/range_check/watch.py --days "$DAYS" \
+            --out advisory-watch.md --json advisory-watch.json
+          cat advisory-watch.md >> "$GITHUB_STEP_SUMMARY"
+          cat advisory-watch.md
+      - name: Fetch GitHub's reviewed advisories of the years asked for
+        env:
+          DAYS: ${{ inputs.days || '30' }}
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse \
+            https://github.com/github/advisory-database adb
+          this=$(date -u +%Y)
+          first=$(date -u -d "$DAYS days ago" +%Y)
+          years=()
+          for ((y = first; y <= this; y++)); do years+=("advisories/github-reviewed/$y"); done
+          git -C adb sparse-checkout set "${years[@]}"
+      - name: Pick up the partial findings of the run that hit the time limit
+        if: ${{ inputs.resume_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN: ${{ inputs.resume_run }}
+        run: |
+          gh run download "$RESUME_RUN" --repo "$GITHUB_REPOSITORY" -n advisory-watch -D resumed
+          cp resumed/watch-*.partial.jsonl . 2>/dev/null || true
+          ls -l watch-*.partial.jsonl || echo "no partial findings in run $RESUME_RUN"
+      - name: Watch Rust, Go, PHP, Ruby, npm, Maven and NuGet
+        env:
+          DAYS: ${{ inputs.days || '30' }}
+          ECOSYSTEMS: ${{ inputs.ecosystems || 'crates.io Go Packagist RubyGems npm Maven NuGet' }}
+          RETRY: ${{ inputs.retry }}
+        run: |
+          retry=()
+          if [ -n "$RETRY" ]; then retry=(--retry "$RETRY"); fi
+          for eco in $ECOSYSTEMS; do
+            python benchmarks/range_check/ecosystems.py --adb adb --ecosystem "$eco" \
+              --work "work-$eco" --out "watch-$eco.json" --days "$DAYS" "${retry[@]}" \
+              --report "watch-$eco.md" || echo "$eco: the study failed" >> "watch-$eco.md"
+            cat "watch-$eco.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "watch-$eco.md"
+          done
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: advisory-watch
+          path: |
+            advisory-watch.md
+            advisory-watch.json
+            watch-*.md
+            watch-*.json
+            watch-*.partial.jsonl
+          if-no-files-found: ignore
+
+  # The corrections depquiet ships: which ones GitHub merged or closed since the last
+  # release. Prints the changes; a release carries them (python corrections/build.py --refresh).
+  corrections:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Refresh the corrections' status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python corrections/build.py --refresh
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, subprocess
+          old = json.loads(subprocess.run(["git", "show", "HEAD:corrections/corrections.json"],
+                                          capture_output=True, text=True, check=True).stdout)
+          new = json.load(open("corrections/corrections.json"))
+          before = {c["id"]: c["status"] for c in old["corrections"]}
+          changed = [c for c in new["corrections"] if before.get(c["id"]) != c["status"]]
+          print("## Advisory corrections\n")
+          if not changed:
+              print("No status changed since the last release.")
+          for c in changed:
+              print(f"- {c['id']}: {before.get(c['id'])} -> **{c['status']}** ({c['correction']})")
+          PY

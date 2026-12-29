@@ -5,12 +5,17 @@ the appropriate package manager command to upgrade them. Only touches
 packages where the verdict is ACTION (not REVIEW or FILTERED) and a fix
 is available, so the blast radius is minimal.
 
-Python projects with a ``uv.lock`` are fixed in the lockfile (``uv lock
---upgrade-package``), whichever scanner found the alert; when uv's resolver
-refuses, the report says what blocks it, as ``--check-fixes`` does. Other
-Python projects are not fixed: ``pip install`` would change whatever
-environment depquiet runs in and leave the requirement files as they are, so
-the alert would come back. They are listed with the requirement to change.
+Projects with a uv.lock, poetry.lock or package-lock.json never get here: the
+CLI applies the verified fix plan for them (``--fix-plan --apply``), one
+version per package, checked together, and never a direct dependency moved
+back. This module is what is left for other projects. Python projects without
+a lock are not fixed: ``pip install`` would change whatever environment
+depquiet runs in and leave the requirement files as they are, so the alert
+would come back. They are listed with the requirement to change.
+
+One upgrade per package, to the highest fix its alerts name: running one per
+fix version moved soupsieve to 4.0.0 and then back to 3.0.2 (depquiet-floor-test,
+2026-11-27), and reported both as fixed.
 
 Usage::
 
@@ -20,13 +25,16 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from depquiet.fixcheck import FixCheck, _classify, _explain
-from depquiet.models import ScanResult, TriageResult, Verdict, clip, version_key
+from depquiet.fixplan import BUN
+from depquiet.models import ScanResult, TriageResult, Verdict, clip, first_items, version_key
+from depquiet.parsers.osv import parse_lockfiles
 
 
 @dataclass
@@ -39,6 +47,7 @@ class FixResult:
     cve: str
     success: bool
     message: str = ""
+    alerts: int = 1  # the package's alerts this one upgrade covers
 
 
 @dataclass
@@ -50,6 +59,7 @@ class FixReport:
     failed: list[FixResult] = field(default_factory=list)
     # Fixes depquiet cannot apply itself: the change to make by hand.
     manual: list[FixResult] = field(default_factory=list)
+    hint: str = ""  # what the project's own tool can do of it
 
     @property
     def total_fixable(self) -> int:
@@ -57,20 +67,19 @@ class FixReport:
 
 
 def find_fixable(scan_result: ScanResult) -> list[TriageResult]:
-    """Return ACTION results that have a known fix version."""
-    seen: set[str] = set()
-    fixable: list[TriageResult] = []
+    """One ACTION result per package to upgrade: the one naming its highest fix."""
+    return [
+        max(group, key=lambda t: version_key(t.vuln.fix_version)) for group in _groups(scan_result)
+    ]
+
+
+def _groups(scan_result: ScanResult) -> list[list[TriageResult]]:
+    """ACTION results with a fix, grouped by the package that carries the fix."""
+    groups: dict[str, list[TriageResult]] = {}
     for tr in scan_result.results:
-        if tr.verdict != Verdict.ACTION:
-            continue
-        if not tr.vuln.fix_version:
-            continue
-        key = f"{tr.vuln.fix_package or tr.vuln.package}@{tr.vuln.fix_version}"
-        if key in seen:
-            continue
-        seen.add(key)
-        fixable.append(tr)
-    return fixable
+        if tr.verdict == Verdict.ACTION and tr.vuln.fix_version:
+            groups.setdefault(tr.vuln.fix_package or tr.vuln.package, []).append(tr)
+    return list(groups.values())
 
 
 def apply_fixes(
@@ -89,35 +98,39 @@ def apply_fixes(
     Returns:
         FixReport with results of each fix attempt.
     """
-    fixable = find_fixable(scan_result)
     report = FixReport()
     pm = scan_result.package_manager
+    from_npm = _from_npm(project)
+    if (project / "bun.lock").is_file():
+        report.hint = BUN
 
-    for tr in fixable:
+    for group in _groups(scan_result):
+        tr = max(group, key=lambda t: version_key(t.vuln.fix_version))
         # Upgrade the package that carries the fix (for npm, often the direct
         # parent), never pin a transitive package as a new direct dependency.
         pkg = tr.vuln.fix_package or tr.vuln.package
         fix_ver = tr.vuln.fix_version
         from_ver = tr.vuln.version
-        cve = tr.vuln.cve
+        cve = first_items([t.vuln.cve for t in group], 3)
 
-        manager = _manager(tr.vuln.package_manager or pm, project)
-        if manager == "pip":
-            report.manual.append(
+        manager = _runner(tr.vuln.package_manager or pm, pkg, project, from_npm)
+        if not manager:
+            report.manual.extend(
                 FixResult(
                     package=pkg,
-                    from_version=from_ver,
-                    to_version=fix_ver,
-                    cve=cve,
+                    from_version=t.vuln.version,
+                    to_version=t.vuln.fix_version,
+                    cve=t.vuln.cve,
                     success=False,
                     message=(
                         f"require {pkg}>={fix_ver} where the project pins {pkg}, then reinstall"
                     ),
                 )
+                for t in group
             )
             continue
         if dry_run:
-            cmd_str = _build_command_str(manager, pkg, fix_ver)
+            cmd_str = " ".join(_command(manager, pkg, fix_ver))
             report.fixed.append(
                 FixResult(
                     package=pkg,
@@ -126,6 +139,7 @@ def apply_fixes(
                     cve=cve,
                     success=True,
                     message=f"Would run: {cmd_str}",
+                    alerts=len(group),
                 )
             )
             continue
@@ -140,6 +154,7 @@ def apply_fixes(
                     cve=cve,
                     success=True,
                     message=result.message,
+                    alerts=len(group),
                 )
             )
         else:
@@ -151,6 +166,7 @@ def apply_fixes(
                     cve=cve,
                     success=False,
                     message=result.message,
+                    alerts=len(group),
                 )
             )
 
@@ -171,19 +187,38 @@ def apply_fixes(
     return report
 
 
-def _manager(manager: str, project: Path) -> str:
-    """A Python alert in a project with a uv.lock is fixed in the lockfile."""
-    if manager in ("pip", "uv") and (project / "uv.lock").is_file():
-        return "uv"
-    return manager
+def _runner(manager: str, package: str, project: Path, from_npm: set[str]) -> str:
+    """The tool that can apply this fix here, ``uv`` or ``npm``; "" for a fix made by hand.
+
+    A name means nothing outside its registry. From 0.17 to 0.114 every other alert ended in
+    ``npm install``: for the Ruby gem rack 2.2.3 that installs whatever somebody published on
+    npm as ``rack@2.2.26``, install scripts included. So npm runs only for a package this
+    project already gets from npm, and nothing else falls back to it.
+    """
+    if manager in ("pip", "uv"):
+        return "uv" if (project / "uv.lock").is_file() else ""
+    return "npm" if manager == "npm" and package in from_npm else ""
 
 
-def _build_command_str(pm: str, package: str, fix_version: str) -> str:
-    """Build the shell command string for display."""
+def _from_npm(project: Path) -> set[str]:
+    """The names in the project's package.json and npm lockfile."""
+    names = {name for name, _, _ in parse_lockfiles(project, only=["package-lock.json"])}
+    try:
+        manifest = json.loads((project / "package.json").read_text(encoding="utf-8"))
+        for section in ("dependencies", "devDependencies", "optionalDependencies"):
+            names.update(manifest.get(section) or {})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return names
+
+
+def _command(pm: str, package: str, fix_version: str) -> list[str]:
     if pm == "uv":
-        return f"uv lock --upgrade-package {package}=={fix_version}"
-    # Default to npm-style
-    return f"npm install {package}@{fix_version}"
+        # Raise the locked version; pyproject.toml ranges stay as written.
+        return ["uv", "lock", "--upgrade-package", f"{package}=={fix_version}"]
+    if pm == "npm":
+        return ["npm", "install", f"{package}@{fix_version}"]
+    raise ValueError(f"depquiet does not run {pm!r}")
 
 
 @dataclass
@@ -194,11 +229,7 @@ class _CmdResult:
 
 def _run_fix(pm: str, package: str, fix_version: str, project: Path) -> _CmdResult:
     """Run the package manager command to fix a vulnerability."""
-    if pm == "uv":
-        # Raise the locked version; pyproject.toml ranges stay as written.
-        cmd = ["uv", "lock", "--upgrade-package", f"{package}=={fix_version}"]
-    else:
-        cmd = ["npm", "install", f"{package}@{fix_version}"]
+    cmd = _command(pm, package, fix_version)
 
     try:
         result = subprocess.run(
@@ -234,11 +265,28 @@ def print_fix_report(report: FixReport, *, dry_run: bool = False) -> None:
     """Print a human-readable fix report to stderr."""
     prefix = "[dry-run] " if dry_run else ""
 
-    if report.fixed:
-        print(f"\n{prefix}✅ Fixed {len(report.fixed)} vulnerabilities:", file=sys.stderr)
+    if report.fixed and dry_run:
+        # Nothing ran, and nothing was resolved: these are attempts, not fixes.
+        print(
+            f"\n{prefix}Would try {_n(len(report.fixed), 'upgrade')}. Not run and not checked "
+            "against the resolver: --check-fixes shows which of them can install.",
+            file=sys.stderr,
+        )
         for r in report.fixed:
             print(
-                f"   {r.cve}  {r.package} {r.from_version} → {r.to_version}",
+                f"   {r.cve}  {r.package} {r.from_version} → {r.to_version}: {r.message}",
+                file=sys.stderr,
+            )
+    elif report.fixed:
+        alerts = sum(r.alerts for r in report.fixed)
+        print(
+            f"\n{prefix}✅ Upgraded {_n(len(report.fixed), 'package')} "
+            f"({_n(alerts, 'alert')}); scan again to confirm what is closed:",
+            file=sys.stderr,
+        )
+        for r in report.fixed:
+            print(
+                f"   {r.package} {r.from_version} → {r.to_version}  ({r.cve})",
                 file=sys.stderr,
             )
 
@@ -248,14 +296,17 @@ def print_fix_report(report: FixReport, *, dry_run: bool = False) -> None:
             print(f"   {r.cve}  {r.package}: {r.message}", file=sys.stderr)
 
     if report.manual:
+        count = len(report.manual)
         print(
-            f"\n{prefix}✋ {len(report.manual)} advisories in "
-            f"{len({m.package for m in report.manual})} packages to fix by hand "
-            "(depquiet edits no requirement files):",
+            f"\n{prefix}✋ {count} {'advisory' if count == 1 else 'advisories'} in "
+            f"{_n(len({m.package for m in report.manual}), 'package')} to fix by hand "
+            "(depquiet edits no requirement files, and runs only npm and uv):",
             file=sys.stderr,
         )
         for line in _manual_lines(report.manual):
             print(f"   {line}", file=sys.stderr)
+        if report.hint:
+            print(f"   {report.hint}", file=sys.stderr)
 
     if report.skipped:
         print(
@@ -264,6 +315,10 @@ def print_fix_report(report: FixReport, *, dry_run: bool = False) -> None:
         )
         for r in report.skipped:
             print(f"   {r.cve}  {r.package} {r.from_version}", file=sys.stderr)
+
+
+def _n(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def _manual_lines(items: list[FixResult]) -> list[str]:

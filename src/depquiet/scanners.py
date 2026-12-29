@@ -3,7 +3,8 @@
 A scanner that isn't installed, can't reach its database, or returns an error
 must never look like "no vulnerabilities". Each runner here returns the
 scanner's report or raises :class:`ScanError`; the engine then tries the
-OSV.dev fallback and, if that fails too, reports the project as not scanned.
+OSV.dev fallback, for Python projects PyPI's advisory data after that, and if
+those fail too, reports the project as not scanned.
 """
 
 from __future__ import annotations
@@ -14,9 +15,15 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from depquiet import elsewhere
 
 
 class ScanError(Exception):
@@ -24,7 +31,16 @@ class ScanError(Exception):
 
 
 def _tail(text: str, limit: int = 300) -> str:
-    text = " ".join(text.split())
+    # A Python traceback ends with the error itself; the frames before it are
+    # noise in a one-line message ("requests.exceptions.ReadTimeout: ...").
+    if "Traceback (most recent call last)" in text:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if lines:
+            return lines[-1][-limit:]
+    # A tool's own deprecation warnings ("warning: The `UV_NATIVE_TLS` ...") say
+    # nothing about the failure and, cut at the limit, start the message mid-word.
+    kept = [line for line in text.splitlines() if not line.lstrip().startswith("warning:")]
+    text = " ".join(" ".join(kept).split()) or " ".join(text.split())
     return text[-limit:] if text else "no output"
 
 
@@ -98,10 +114,11 @@ def run_pnpm_audit(project: Path) -> dict[str, Any]:
     return data
 
 
-def lock_pins(lockfile: Path) -> tuple[list[str], list[str]]:
+def lock_pins(lockfile: Path, *, every: bool = False) -> tuple[list[str], list[str]]:
     """``name==version`` for every registry package in a uv.lock / poetry.lock.
 
-    Local, path and git packages are skipped (nothing to look up). When a
+    With ``every``, also for the packages locked from git, a URL, a file or a folder, by the
+    version number the lockfile gives them (see ``elsewhere``). When a
     lockfile pins one name to several versions (platform markers, e.g. torch
     cpu/cuda), pip-audit rejects the duplicates, so the first pins and additional
     variants are returned separately. Callers must audit both lists.
@@ -110,13 +127,19 @@ def lock_pins(lockfile: Path) -> tuple[list[str], list[str]]:
     pins: dict[str, str] = {}
     variants: list[str] = []
     seen: set[str] = set()
+    found: list[tuple[str, str]] = []
     for pkg in data.get("package") or []:
         source = pkg.get("source") or {}
         if any(k in source for k in ("virtual", "editable", "directory", "path", "git")):
             continue
         if source.get("type") in ("directory", "git", "file", "url"):
             continue
-        name, version = re.sub(r"[-_.]+", "-", pkg["name"]).lower(), pkg["version"]
+        found.append((pkg["name"], pkg["version"]))
+    if every:
+        others = elsewhere.read(lockfile.parent, [lockfile.name])
+        found += [(name, version) for name, version, _ in elsewhere.numbered(others)]
+    for raw, version in found:
+        name = re.sub(r"[-_.]+", "-", raw).lower()
         pin = f"{name}=={version}"
         if pin in seen:
             continue
@@ -252,6 +275,8 @@ class _RequirementPlan:
     # Requirements in a resolved file that are not exact pins, by file.
     unpinned: dict[Path, list[str]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # Every file that was read, the ones it includes too.
+    read: list[Path] = field(default_factory=list)
 
 
 def is_compiled_requirements(path: Path) -> bool:
@@ -286,6 +311,7 @@ def _plan_requirements(project: Path) -> _RequirementPlan:
             parsed = pinned_requirements(path)
         except (OSError, UnicodeDecodeError):
             parsed = None
+        plan.read.append(path)
         if parsed is not None:
             queue += [p for p in parsed[1] if p.is_relative_to(project)]
         if parsed is not None and is_compiled_requirements(path):
@@ -320,6 +346,18 @@ def _plan_requirements(project: Path) -> _RequirementPlan:
         plan.notes.append(f"Not audited, because not fully pinned: {names(left_out)}.")
     plan.pins = list(dict.fromkeys(plan.pins))
     return plan
+
+
+def requirement_lines(project: Path) -> list[tuple[str, str]]:
+    """Each line of the requirement files that an audit of the project reads, and its file."""
+    found = []
+    for path in _plan_requirements(project).read:
+        name = path.relative_to(project).as_posix() if path.is_relative_to(project) else path.name
+        try:
+            found += [(name, line) for line in _requirement_lines(path)]
+        except (OSError, UnicodeDecodeError):
+            continue
+    return found
 
 
 def _pin_batches(pins: list[str]) -> list[list[str]]:
@@ -395,12 +433,15 @@ def run_pip_audit(project: Path) -> dict[str, Any]:
     project = project.resolve()
     executable = shutil.which("pip-audit")
     if executable is None:
-        raise ScanError("pip-audit is not installed (pip install pip-audit).")
+        raise ScanError(
+            "pip-audit is not installed (pip install pip-audit, or uvx --with pip-audit depquiet)."
+        )
     with tempfile.TemporaryDirectory() as tmp:
         # (pip-audit arguments, pins to audit instead if those arguments fail)
         targets: list[tuple[list[str], list[str]]] = []
         notes: list[str] = []
         loose_by_file: dict[str, list[str]] = {}
+        resolved = False  # pip read every line, so the report names what each address gave
         counter = 0
 
         def pin_targets(pins: list[str]) -> list[list[str]]:
@@ -418,18 +459,19 @@ def run_pip_audit(project: Path) -> dict[str, Any]:
         )
         if lock is not None:
             try:
-                pins, variants = lock_pins(lock)
+                pins, variants = lock_pins(lock, every=True)
             except (ValueError, KeyError, OSError) as e:
                 raise ScanError(f"could not read {lock.name}: {e}") from e
             targets = [(args, []) for args in pin_targets(pins + variants)]
             if not targets:
-                raise ScanError(f"found no registry packages to audit in {lock.name}.")
+                raise ScanError(f"found no packages with a version to audit in {lock.name}.")
         elif requirement_files(project):
             plan = _plan_requirements(project)
             notes = plan.notes
             targets = [(args, []) for args in pin_targets(plan.pins)]
             targets += [(["-r", str(path)], fallback) for path, fallback in plan.resolve]
             loose_by_file = {str(path): names for path, names in plan.unpinned.items()}
+            resolved = not plan.pins
             if not targets:
                 raise ScanError("the requirement files list no registry packages to audit.")
         elif (project / "pyproject.toml").exists():
@@ -480,11 +522,13 @@ def run_pip_audit(project: Path) -> dict[str, Any]:
                 # pip could not resolve the file (a build dependency, a
                 # conflict, a private index). Its exact pins can still be
                 # looked up; what they pull in without listing cannot.
+                resolved = False
                 parts = [audit(pinned) for pinned in pin_targets(fallback)]
                 loose = loose_by_file.get(args[1], [])
                 notes.append(
                     f"pip could not resolve {Path(args[1]).name}; audited the "
-                    f"{len(fallback)} pinned versions it lists, without the packages "
+                    f"{len(fallback)} pinned version{'s' if len(fallback) != 1 else ''} it lists, "
+                    "without the packages "
                     "they pull in."
                     + (
                         f" Not audited, having no exact version: {', '.join(loose)}."
@@ -501,4 +545,115 @@ def run_pip_audit(project: Path) -> dict[str, Any]:
             report = {"dependencies": []}
         if notes:
             report["depquiet_notes"] = notes
+        if resolved:
+            report["depquiet_resolved"] = True
         return report
+
+
+_NOT_ON_PYPI = re.compile(r"not found on PyPI\b.*\((?P<version>[^()\s]+)\)\s*$")
+
+
+def not_on_pypi(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """The releases pip-audit skipped because PyPI does not have them, as (name, version).
+
+    pip-audit asks PyPI about each release and leaves out what it does not find, with a line
+    in its report and exit code 0. PyPI deletes a hijacked release, so those are left out;
+    so is a build from another index (``torch`` 2.3.1+cpu).
+    """
+    found = []
+    for dep in report.get("dependencies") or []:
+        reason = dep.get("skip_reason") if isinstance(dep, dict) else None
+        match = _NOT_ON_PYPI.search(reason) if isinstance(reason, str) else None
+        if match and isinstance(dep.get("name"), str):
+            found.append((dep["name"], match["version"]))
+    return found
+
+
+PYPI_JSON_URL = "https://pypi.org/pypi/{name}/{version}/json"
+
+
+def _pypi_vulns(name: str, version: str, timeout: int = 30) -> list[dict[str, Any]] | None:
+    """PyPI's advisories for one release; ``None`` when PyPI has no such release.
+
+    Any other failure raises: a lookup that did not happen must not read as clean.
+    """
+    url = PYPI_JSON_URL.format(
+        name=urllib.parse.quote(name, safe=""), version=urllib.parse.quote(version, safe="")
+    )
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise ScanError(f"PyPI answered {e.code} for {name}=={version}.") from e
+    except (OSError, ValueError) as e:
+        raise ScanError(f"could not reach PyPI ({e}).") from e
+    found = data.get("vulnerabilities") if isinstance(data, dict) else None
+    if not isinstance(found, list):
+        raise ScanError(f"PyPI returned no advisory list for {name}=={version}.")
+    return found
+
+
+def run_pypi_advisories(project: Path) -> dict[str, Any]:
+    """Look up the project's exact pins in PyPI's advisory data, without pip-audit.
+
+    The last resort when pip-audit is not installed and OSV.dev cannot be reached
+    (a proxy that allows package registries only). PyPI serves the same OSV data
+    that pip-audit reads by default, so the report has pip-audit's shape and is
+    parsed by the same parser. Only exact pins are looked up: nothing is resolved.
+    """
+    project = project.resolve()
+    notes: list[str] = []
+    lock = next((project / n for n in ("uv.lock", "poetry.lock") if (project / n).exists()), None)
+    if lock is not None:
+        try:
+            pins, variants = lock_pins(lock, every=True)
+        except (ValueError, KeyError, OSError) as e:
+            raise ScanError(f"could not read {lock.name}: {e}") from e
+        pins += variants
+    elif requirement_files(project):
+        plan = _plan_requirements(project)
+        notes = plan.notes
+        pins = list(plan.pins)
+        for path, lenient in plan.resolve:
+            pins += lenient
+            loose = plan.unpinned.get(path, [])
+            notes.append(
+                f"Looked up the exact versions in {path.name} only; packages they pull "
+                "in were not resolved."
+                + (f" Not audited, having no exact version: {', '.join(loose)}." if loose else "")
+            )
+        pins = list(dict.fromkeys(pins))
+    else:
+        raise ScanError("PyPI lookup needs a uv.lock, poetry.lock or pinned requirements file.")
+    if not pins:
+        raise ScanError("found no exact versions to look up on PyPI.")
+
+    pairs = [tuple(pin.split("==", 1)) for pin in pins]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        answers = list(pool.map(lambda nv: _pypi_vulns(nv[0], nv[1]), pairs))
+
+    missing: list[str] = []
+    deps: list[dict[str, Any]] = []
+    for (name, version), found in zip(pairs, answers, strict=True):
+        if found is None:
+            missing.append(f"{name}=={version}")
+            continue
+        vulns = [
+            {
+                "id": v.get("id", ""),
+                "aliases": list(v.get("aliases") or []),
+                "fix_versions": list(v.get("fixed_in") or []),
+                "description": v.get("details") or v.get("summary") or "",
+            }
+            for v in found
+            if isinstance(v, dict) and not v.get("withdrawn")
+        ]
+        deps.append({"name": name, "version": version, "vulns": vulns})
+    if missing:
+        more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+        shown = ", ".join(missing[:5]) + more
+        notes.append(f"Not on PyPI, so not audited: {shown}.")
+    return {"dependencies": deps, "depquiet_notes": notes, "missing": missing}

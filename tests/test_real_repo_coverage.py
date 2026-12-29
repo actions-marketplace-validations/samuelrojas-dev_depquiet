@@ -291,9 +291,9 @@ def test_chosen_scanner_reports_the_other_ecosystem_as_not_scanned(
     (tmp_path / "pyproject.toml").write_text('[project]\nname="svc"\n', encoding="utf-8")
     seen: list[str | None] = []
 
-    def fake(pm, project, *, offline):
+    def fake(pm, project, *, offline, own=None, **_):
         seen.append(pm)
-        return [], str(pm), ""
+        return [], str(pm), "", True
 
     monkeypatch.setattr(engine, "_run_scanner", fake)
     chosen = scan(tmp_path, skip_epss=True, scanner="pip")

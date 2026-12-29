@@ -5,6 +5,10 @@
 depquiet is pre-1.0. Security fixes go into the latest 0.x release only, so upgrade to the
 newest version before reporting.
 
+Past problems, with the releases they affect, are in the
+[published advisories](https://github.com/samuelrojas-dev/depquiet/security/advisories) and in the
+[changelog](CHANGELOG.md) under *Security*.
+
 ## Reporting a vulnerability
 
 Please report it privately. **Do not open a public issue.**
@@ -37,7 +41,10 @@ from the project or its dependencies:
 | `--check-fixes`, `--fix-plan` | `uv lock --dry-run` (on a temporary copy for `--fix-plan`) | Yes: uv can run build hooks |
 | `--fix-plan --apply`, the Action's `fix-pr` | `uv lock --upgrade-package` on the project | Yes: uv can run build hooks |
 | `--fix-plan` on a Poetry project (also with `--apply`, `fix-pr`) | `poetry update --lock`, on temporary copies and then on the project | Yes: Poetry can build a package to read its metadata |
-| `--fix` | `uv lock --upgrade-package`, or `npm install pkg@version` | Yes: npm runs install scripts |
+| `--fix` | `uv lock --upgrade-package`, or `npm install pkg@version` for a package the project already gets from npm; nothing for other ecosystems | Yes: npm 11 and older run install scripts; npm 12 only the ones you allow |
+| `depquiet history` | `git log`, `git cat-file` and other commands that read the repository; in a partial clone, `git fetch` for the old lockfiles it lacks | No |
+| Any scan of a git clone | `git remote get-url origin` and, for a [known application](docs/applications.md), `git describe --tags` | No |
+| Any scan of a project that takes a package from GitHub | `git fetch`, `diff`, `diff-tree` and `log` in empty temporary folders, to list the files of that package's releases ([why](docs/not-checked.md)). Nothing is checked out or run | No |
 
 Run those modes on code you trust, as you would `pip install` or `npm install`. In CI,
 treat a pull request from a fork accordingly; the Action's `fix-pr` refuses to run on pull
@@ -46,15 +53,20 @@ produced and start no scanner.
 
 ## What depquiet sends over the network
 
-Only package names, versions and advisory or CVE ids, never source code. `--offline` turns
-off every request depquiet makes itself:
+Only package names, versions and advisory or CVE ids, and the public or private address of a
+package that your project takes from GitHub. Never source code. `--offline` turns off every
+request depquiet makes itself:
 
 | Endpoint | When | What is sent |
 |---|---|---|
 | `api.first.org` (EPSS) | by default | CVE ids |
 | `www.cisa.gov` (KEV catalog) | `--kev` | nothing (the catalog is downloaded) |
-| `api.osv.dev` | lockfiles that depquiet looks up itself; advisories reported without a CVE id (npm audit) | package names and versions; advisory ids |
+| `api.osv.dev` | every scan of npm or Python dependencies, to find [known malware](docs/malware.md); lockfiles that depquiet looks up itself; `depquiet history`; advisories reported without a CVE id (npm audit); a [known PHP application](docs/applications.md) | names and versions of the locked packages, private ones included; for `history`, the names in every past lockfile, and versions only of packages that ever had a malicious release; advisory ids; the application's public name and version |
+| `registry.npmjs.org`, `pypi.org` | a release is reported as malware | the name and version of that release |
+| `github.com`, `raw.githubusercontent.com` | a package comes from GitHub, as a fork or a commit, and an advisory names it: [its code is compared with the fix](docs/not-checked.md) | the address of that repository, its commit, and the paths of the files that the fix changed |
 | `pypi.org` | `--license` | package names and versions |
+| `pypi.org`, `registry.npmjs.org`, `api.osv.dev`, `github.com`, `codeload.github.com` | only `depquiet names` | the names that your files ask for, private ones included, and the addresses of GitHub in your install commands, workflows and hooks, or in the list of `--catalog` |
+| `api.github.com` | only `--fix-evidence`, `--range-check`, `--dependabot-check`, `depquiet org` and, with a token, `depquiet names` | the repositories, commits, advisories and accounts that it asks about; your token, when there is one in `GITHUB_TOKEN`, `GH_TOKEN` or `DEPQUIET_GITHUB_TOKEN` |
 
 The scanners depquiet starts (pip-audit, npm, uv, Trivy) reach their own registries and
 advisory databases.

@@ -1,0 +1,141 @@
+# Measures --range-check on popular uv projects, at pinned commits.
+#
+# Manual only: it installs each project's locked dependencies (uv sync), which
+# can run their build hooks. Nothing here has secrets or write access, and no
+# token is used.
+name: range-check benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # with pipefail: a check that fails before "| tee" fails the job
+
+jobs:
+  measure:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: mitmproxy
+            repository: mitmproxy/mitmproxy
+            commit: 046618526875cad96d23043bef78b3ffd422b033
+          - project: saleor
+            repository: saleor/saleor
+            commit: d2f08adcb5a3ab90d29ca2b7a4ea35bcadcc2947
+          - project: zulip
+            repository: zulip/zulip
+            commit: 4b6fbb1a8f14df85854bc734449951ff03289c18
+          - project: mlflow
+            repository: mlflow/mlflow
+            commit: f27842ca87534127f65915b4b6a9d60bd1d53316
+          - project: paperless-ngx
+            repository: paperless-ngx/paperless-ngx
+            commit: b783d5e8957d3060c6686ba34944e1da0c1e3b41
+          - project: mealie
+            repository: mealie-recipes/mealie
+            commit: 7542673b264a4db2b3aa83e0052c7645648f3d2a
+          - project: langflow
+            repository: langflow-ai/langflow
+            commit: 2a5a4360e4192a658f0a53fdc48f6d0f0acbe4ea
+          - project: posthog
+            repository: PostHog/posthog
+            commit: 77c260eac93b9a914b66a9be450417e7861788b9
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: depquiet
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.commit }}
+          path: project
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install depquiet from this commit
+        run: python -m pip install ./depquiet pip-audit==2.10.1 uv==0.13.8
+      - name: Run depquiet --range-check
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: |
+          # Exit code 1 means action alerts were found: expected here.
+          depquiet --path project --range-check --json > report.json || [ $? -eq 1 ]
+          # Artifacts are not always reachable: the job log carries the results too.
+          python - <<'PY' | tee row.md
+          import json, os
+          found = json.load(open("report.json")).get("range_check")
+          if found is None:
+              print(f"| {os.environ['PROJECT']} | not run | |")
+          else:
+              print(f"| {os.environ['PROJECT']} | {len(found)} | "
+                    + "; ".join(f"{m['package']} {m['version']} {m['advisory']}" for m in found) + " |")
+              for m in found:
+                  print(json.dumps(m))
+          PY
+          {
+            echo "| Project | Missed releases | Which |"
+            echo "|:--|--:|:--|"
+            head -1 row.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: range-check-${{ matrix.project }}
+          path: report.json
+          if-no-files-found: ignore
+
+  action:
+    # The Action itself, with range-check: true, on lockfiles that pin releases an
+    # advisory's range leaves out (benchmarks/fixtures/range-check-lockfiles). Reads
+    # crates.io, proxy.golang.org, rubygems.org, OSV.dev and GitHub; builds nothing.
+    name: Action, range-check on Cargo.lock, go.mod, Gemfile.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: depquiet Action
+        uses: ./
+        with:
+          path: benchmarks/fixtures/range-check-lockfiles
+          range-check: "true"
+          fail-on-action: "false"
+          install-pip-audit: "false"
+      - name: The expected releases are reported
+        run: |
+          scan=$(find "$RUNNER_TEMP" -name scan.json | head -n 1)
+          python3 - "$scan" <<'PY'
+          import json, sys
+          results = json.load(open(sys.argv[1]))["range_check"]
+          found = {(m["package"], m["advisory"]) for m in results}
+          for m in results:
+              print(m["package"], m["version"], "->", m.get("upgrade_to") or "(none)")
+          want = {
+              ("github.com/kyverno/kyverno", "GHSA-f9g8-6ppc-pqq4"),
+              ("katello", "GHSA-fwj4-6wgp-mpxm"),
+          }
+          # GitHub merged the wasmtime correction on December 7, 2026: its range now
+          # covers 41.0.3, so reporting it would be wrong.
+          fixed = {("wasmtime", "GHSA-243v-98vx-264h")}
+          print("reported:", sorted(found))
+          missing = want - found
+          if missing:
+              sys.exit(f"not reported: {sorted(missing)}")
+          if found & fixed:
+              sys.exit(f"reported though the advisory now covers it: {sorted(found & fixed)}")
+          unnamed = [m["package"] for m in results if not m.get("upgrade_to")]
+          if unnamed:
+              sys.exit(f"no release with the fix named for: {unnamed}")
+          PY

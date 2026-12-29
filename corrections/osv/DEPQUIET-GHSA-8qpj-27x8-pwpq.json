@@ -1,0 +1,116 @@
+{
+ "schema_version": "1.7.0",
+ "id": "DEPQUIET-GHSA-8qpj-27x8-pwpq",
+ "modified": "2026-12-28T00:00:00Z",
+ "published": "2026-12-23T00:00:00Z",
+ "upstream": [
+  "GHSA-8qpj-27x8-pwpq"
+ ],
+ "summary": "Corrected affected versions for GHSA-8qpj-27x8-pwpq",
+ "details": "Langflow: PythonREPLComponent executes unsandboxed Python code, enabling authenticated RCE and privilege escalation\n\nLists only PyPI's `langflow`. The Python REPL component is also in `lfx`, published on its own: every release before 1.10.1 runs the code with no check, and 1.10.1 adds one. `langflow-base` has it too: its own copy up to 0.6.9, and the one in `lfx` from 0.7.0 to 0.10.0. Two other Langflow advisories (GHSA-j8f7-x8jm-wmm4 and GHSA-w794-rj3p-xv45) already list the three packages. It matters if you run the Python Interpreter or Python REPL component.\n\nChecked by hand against the advisory's fix commit and the published releases. Correction proposed to GitHub: https://github.com/github/advisory-database/pull/13211.",
+ "affected": [
+  {
+   "package": {
+    "ecosystem": "PyPI",
+    "name": "langflow"
+   },
+   "ranges": [
+    {
+     "type": "ECOSYSTEM",
+     "events": [
+      {
+       "introduced": "0"
+      },
+      {
+       "fixed": "1.10.1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "package": {
+    "ecosystem": "PyPI",
+    "name": "lfx"
+   },
+   "ranges": [
+    {
+     "type": "ECOSYSTEM",
+     "events": [
+      {
+       "introduced": "0"
+      },
+      {
+       "fixed": "1.10.1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "package": {
+    "ecosystem": "PyPI",
+    "name": "langflow-base"
+   },
+   "ranges": [
+    {
+     "type": "ECOSYSTEM",
+     "events": [
+      {
+       "introduced": "0"
+      },
+      {
+       "fixed": "0.10.1"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "references": [
+  {
+   "type": "ADVISORY",
+   "url": "https://github.com/advisories/GHSA-8qpj-27x8-pwpq"
+  },
+  {
+   "type": "REPORT",
+   "url": "https://github.com/github/advisory-database/pull/13211"
+  },
+  {
+   "type": "FIX",
+   "url": "https://github.com/langflow-ai/langflow/pull/13700"
+  },
+  {
+   "type": "FIX",
+   "url": "https://github.com/langflow-ai/langflow/commit/2754c84aad1306f463db1c3bbb3e8ffbe85da77d"
+  }
+ ],
+ "database_specific": {
+  "status": "open",
+  "merged": null,
+  "confirmed_by_maintainer": false,
+  "severity": "CRITICAL",
+  "upstream_affected": [
+   {
+    "package": {
+     "ecosystem": "PyPI",
+     "name": "langflow"
+    },
+    "ranges": [
+     {
+      "type": "ECOSYSTEM",
+      "events": [
+       {
+        "introduced": "0"
+       },
+       {
+        "fixed": "1.10.1"
+       }
+      ]
+     }
+    ]
+   }
+  ],
+  "upstream_modified": "2026-10-06T13:38:28Z"
+ }
+}

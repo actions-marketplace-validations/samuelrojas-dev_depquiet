@@ -1,0 +1,593 @@
+# Names that nobody has
+
+If your project asks PyPI or npm for a name that nobody has there, whoever registers it decides what you install next. That
+is how [PyTorch's nightly builds were attacked](https://www.csoonline.com/article/3684468/pytorch-suffers-supply-chain-attack-via-dependency-confusion.html)
+in December 2022: one of its packages was only on PyTorch's own index, and somebody took the name on PyPI.
+
+Most of the time nothing warns you. When the newest release of a package asks for such a name, for example in an extra,
+pip and uv go back to an older release that does not, and the most that they say is that it does not have the extra. You
+get old code, and the day that somebody takes the name you get the newest release, with theirs.
+
+The people who follow your instructions are in the same place. `npx acme-tool` runs whatever npm has under that name, right
+away, and so does `uvx acme-tool` with PyPI. If a guide, an error message or the configuration of an MCP server has a name
+that nobody has, the command only fails until somebody takes it.
+
+Coding agents are in a worse place. In a terminal, npx asks you before it downloads something. When nobody is at the keyboard
+(an agent, CI) it does not ask, and goes on. Instructions for an agent such as "run `npx acme-tool guide`" are fine while the
+package that has that program is installed. In a new clone it is not, and npx asks npm for `acme-tool`.
+
+And npm asks for some names by itself. Many packages bring a part for each kind of computer (`acme-linux-x64`, `acme-win32-x64`),
+which they list as optional. When npm does not have one of them, it installs the rest and says nothing.
+
+Somebody may have taken the name already, with a package that has almost nothing inside. Then nothing fails at all:
+everything installs, and what you get next is up to them.
+
+Or with one that looks like a real package. Somebody goes through a list of names that guides ask for and that nobody has,
+takes them, and fills each one with code that an AI wrote. Nothing is empty, nothing fails, and your guide sends people to a
+stranger. What gives it away is the date: **your files had the name before the registry did**.
+
+Some of those packages are malware. When npm finds out, it takes the package away and keeps the name, with an empty package. The
+command in your guide works again and does no harm, so nobody looks at it, and nobody hears that for some days or weeks it
+installed something else.
+
+And there are the names of your own new packages. The code is on GitHub for weeks or months before the first release, and in the
+meantime anybody can take the name.
+
+An address of GitHub has a name in it too. `pip install git+https://github.com/acme-dev/tool` goes on working after `acme-dev`
+changes its name to `acme`, because GitHub sends the old address to the new one. But the old name
+[is free for anybody](https://docs.github.com/articles/changing-your-github-username), and whoever takes it and makes a repository
+called `tool` gets everybody who still uses that address.
+
+Last, a good name can have a bad release. When somebody hijacks a package, `"acme-settings": "^0.2.0"` gets what they published,
+until the registry removes it. Sometimes the registry forgets one.
+
+`depquiet names` finds all of these.
+
+- [In a project](#in-a-project)
+- [Where it looks](#where-it-looks)
+- [Almost empty packages](#almost-empty-packages)
+- [Names that somebody took after you](#names-that-somebody-took-after-you)
+- [Names that were malware](#names-that-were-malware)
+- [Malware with the next install](#malware-with-the-next-install)
+- [Accounts of GitHub that are not there](#accounts-of-github-that-are-not-there)
+- [Accounts of GitHub that are newer than your files](#accounts-of-github-that-are-newer-than-your-files)
+- [Your packages that are not published yet](#your-packages-that-are-not-published-yet)
+- [The names of your packages without the scope](#the-names-of-your-packages-without-the-scope)
+- [Your list of plugins](#your-list-of-plugins)
+- [What to do](#what-to-do)
+- [Options and exit codes](#options-and-exit-codes)
+- [What it does not see](#what-it-does-not-see)
+- [Other tools](#other-tools)
+
+## In a project
+
+```bash
+uvx depquiet names
+```
+
+It needs nothing installed. With invented packages:
+
+```
+The newest release asks for a name that PyPI does not have, so you get an older one:
+  acme-office[slides]  requirements.txt:2
+      through acme-web
+      3.4 asks for acme-fonts, and nobody has that name on PyPI. The newest one that does not is 2.9
+      of 3 June 2024, 6 releases back: pip and uv give you that one or an older one, without saying
+      why. It has no extra called slides.
+
+Your project asks for names that PyPI does not have:
+  acme-billing  requirements.txt:3
+      Nobody has that name on PyPI. With --extra-index-url PyPI is asked too, and the higher version
+      of the two is taken.
+
+Your files tell people to install names that PyPI does not have:
+  acme-toolz  README.md:4
+      Nobody has that name on PyPI.
+
+Your files tell people to install names that npm does not have:
+  acme-mcp  .mcp.json:3, docs/start.md:12
+      Nobody has that name on npm.
+  acme-run  .claude/skills/use-acme/SKILL.md:9
+      Nobody has that name on npm. It is a program of acme-tools. Where that one is not installed, npx
+      asks npm for acme-run, and with an agent or in CI it does not ask you first. Write npx
+      --package=acme-tools acme-run.
+
+npm installs these by itself with your packages, and it does not have them:
+  acme-core-win32-x64  asked by acme-core 2.1.0 (package-lock.json)
+      Nobody has that name on npm.
+They are optional, so npm goes on without them and says nothing. If somebody takes one of the names,
+the next install brings what they put there.
+
+PyPI has these, but there is almost nothing inside:
+  acme-print  requirements.txt:4
+      through acme-office[paper]
+      It has 2 lines of code and one release: 0.1.0, of 3 June 2024. On PyPI it belongs to somebody,
+      and acme-office to acme-inc.
+
+Your files had these names before PyPI did, and somebody has them there now:
+  acme-tool  docs/start.md:3
+      Your files ask for it since 10 March 2026. Its first release on PyPI is of 2 October 2026, and
+      it belongs to somebody. It has no link to you.
+If the package is yours, or you know whose it is, use --accept. If not, whoever has it decides what
+the people who follow your files install: take the name out of them, and write to PyPI in private.
+
+npm took these packages away, and your files still ask for them:
+  acme-deploy  README.md:15
+      It is listed as malware (MAL-2026-0000). Its first release was of 3 June 2026, and npm has the
+      name since 27 June 2026. Your files ask for it since 10 March 2026: from 3 June 2026 to 27 June
+      2026, whoever did what they say got what somebody had put there.
+npm keeps these names and has an empty package there, so today the command does no harm. Correct it,
+and look for the old package in the computers and the CI that may have run it.
+```
+
+It sends the names to PyPI and npm and reads what they say about each one, and the file of the Python packages that are very
+small. It asks [OSV.dev](https://osv.dev) whether the names of the report have a record of malware. It installs nothing and runs
+nothing: not even a `setup.py`, which it only reads.
+
+## Where it looks
+
+1. **Your dependencies.** For each one it takes the newest release that you allow, reads what it asks for with the extras
+   that you use, and goes on with the dependencies of the dependencies. If one asks for a name that is not there, it looks
+   for the newest older release that does not.
+2. **Your own requirements.** `pyproject.toml` (extras, dependency groups, Poetry), `requirements*.txt` and `.in` with the
+   files that they include, `setup.cfg`, `setup.py`, and what `uv.lock`, `poetry.lock` and `pdm.lock` took from PyPI, in
+   every folder of the repository except the tests.
+   - A package that comes from git, a folder or an index that is asked instead of PyPI is not a problem, and is only named.
+   - It is one when PyPI is asked as well: `--extra-index-url` and `--find-links` in pip, `index-strategy = "unsafe-..."` in
+     uv, a `supplemental` source in Poetry.
+   - It is one too when **your own package on PyPI** asks for the name. `tool.uv.sources` only works in your repository: the
+     people who install your package get the name without the address, so they are sent to PyPI.
+3. **The install commands in your files.** `pip install`, `uv add`, `uvx`, `pipx` and others, and for npm `npm install`,
+   `npx`, `npm create`, `yarn`, `pnpm` and `bun`, in documents, notebooks, the messages of your code, Dockerfiles, workflows,
+   and the instructions for coding agents (`AGENTS.md`, `SKILL.md`, the rules of Cursor). One wrong letter in an error message
+   is enough. When the name is a program of one of your packages, it says which one.
+   - **Messages without a command.** `raise RuntimeError("You must install acme_auth")`: whoever reads that writes
+     `pip install acme_auth`. It counts when the same file imports the module and goes on without it. Sometimes the package has
+     another name than the module, and then the message sends people to the wrong one. Or it is a package that only your
+     company has, and nobody outside can know that.
+4. **The MCP servers.** What a configuration starts with `npx` or `uvx` (`"command": "npx", "args": ["-y", "acme-mcp"]`), in
+   files such as `.mcp.json` and in the documents that people copy it from. The server usually gets your keys, and starts
+   again every day.
+5. **Your `package.json` files**, except what comes from a folder, git or another registry (`.npmrc`, `.yarnrc.yml`). In
+   `optionalDependencies`, npm goes on without a package that is not there, and does not say so.
+6. **The optional parts of your npm packages.** What the packages in your `package.json` files list in `optionalDependencies` in
+   their newest release, and what every package in a `package-lock.json` or `npm-shrinkwrap.json` asks for and the lockfile does
+   not have: npm leaves out the ones that it did not find.
+
+A name can also be **taken without a release**, and then whoever has it can publish one at any time, or be **in quarantine on
+PyPI**: somebody had it, and PyPI stopped the installs because it may be malware. Then look for that package in the computers and
+the CI that did what your files say. On npm it can be one that **was removed**, and others can take those. The
+report says which.
+
+A name with a scope, such as `@acme/tool`, can only be published by whoever has the scope. When somebody has it, the name is
+only mentioned at the end. Look at who that is: the scope of a company can belong to another person.
+
+## Almost empty packages
+
+When everything that a project needs is on PyPI, a tool that looks for names that nobody has sees no problem. But look at who
+has them. A package with two lines of code, that belongs to somebody else than the one that asks for it, may be there only to
+hold the name.
+
+It is reported when all of this is true:
+
+- It never had more: no release has a file of 12 kB or more, and the newest one has at most 10 lines of code (1,000 characters),
+  does not install other packages and has no types (`.pyi`). The tests, the documents and what a `setup.py` says about the
+  package do not count as code.
+- PyPI says that it belongs to **other accounts** than every package that asks for it. If your own files ask for it, they are
+  the accounts of your own packages.
+- It does not belong to an [organization](https://docs.pypi.org/organization-accounts/): PyPI looks at who it is before it
+  approves one.
+
+It does not mean that somebody wants to do harm. It can be a friend who took the name to protect it, a project that has not
+started, or the author with another account. Look at the package's page, and ask whoever asks for it. If it is fine:
+
+```bash
+depquiet names --accept acme-print
+```
+
+If its `setup.py` runs programs or uses the network when it is installed, the report says so. Do not install that one to see
+what it does.
+
+## Names that somebody took after you
+
+You write `pip install acme-tool` in a guide, for a package that you want to publish, that has another name, or that a program
+wrote there by mistake. It is never published. Months later somebody takes the name, and the command works, with their code.
+
+For every name in your requirements, your `package.json` files and your install commands that is **new on PyPI or npm (the last
+year)**, it asks git since when your files have it. The name is reported when they had it more than a day before its first
+release, unless the registry and your files say that it is yours: the account, the owner of the repository, the author or the
+description are the same. A package of an [organization](https://docs.pypi.org/organization-accounts/) of PyPI is not reported
+either, nor a name of npm with a scope, which only its owner can publish.
+
+The last year does not count when there is **almost nothing inside** the package: then it is reported however long ago somebody took
+the name, with the day of both.
+
+It is a question, not an accusation. It can also be a partner who published the package after you wrote about it, somebody who
+did it for the author, or your own package without a link to your repository. If you know whose it is, use `--accept`, and if it
+is yours, give it that link: `project.urls` in `pyproject.toml`. And no report does not mean that a package is yours: look at its
+page.
+
+It needs the history of the repository. A shallow clone, as `actions/checkout` makes by default, does not have it, and the report
+says so: use `fetch-depth: 0`.
+
+I tried it on 145 well-known projects, taken at random from the ones whose documents have commands for Python. It reported one
+name, and it was true: somebody else than its authors had published the package. For npm I tried it on 162 projects taken at random
+from the ones whose files ask for its packages, about 11,800 names in all. It reported one name, and that was true too: a
+security company had taken it, with an empty package, so that nobody else could.
+
+### When one account has several
+
+One name can be a coincidence. If one account has three or more of the names that are almost empty or that somebody took after you,
+the report says it on its own:
+
+```
+3 of these names belong to one account on PyPI, acme-bot: acme-fonts, acme-print, acme-speech. It
+published all of them on 3 June 2024. Look at that account first.
+```
+
+That is what it looks like when somebody reads the requirements of a project and takes every name that is free. One new release of
+each is all it needs to reach the people who install the project. It happens to projects that keep some of their packages on a
+server of their own and install them with `--find-links` or `--extra-index-url`: pip asks PyPI too, and takes the higher version of
+the two. In JSON it is `same_account`.
+
+## Names that were malware
+
+When npm removes a package because of what was inside, it publishes an empty one in its place (`0.0.1-security`), and nobody else
+can have the name. If your files still ask for it, the report has:
+
+- the record of the malware, from the [OpenSSF's list](https://github.com/ossf/malicious-packages) in OSV.dev;
+- from when to when somebody else had the name, as npm tells it;
+- since when your files have it. If they had it in those days, whoever did what they say got what was there.
+
+A record says that npm or a scanner classified the package as malware. It does not always say what it did, and some of them were
+the test of a researcher. depquiet cannot see whether somebody installed it.
+
+A program of one of your dependencies (`npx acme-run`) is left out, because it is there before anybody runs it. The names that npm
+keeps without a record of malware, and the ones that are part of Node.js, such as `fs`, are only named at the end: installing them
+does nothing.
+
+The report also says when a name that nobody has today, or that somebody took after you, has a record of malware.
+
+## Malware with the next install
+
+A lockfile keeps you on the versions that it has. Without one, and in every update, your ranges decide: `^0.2.0` gets the newest
+0.2.x that npm has that day. A scanner that reads your lockfile only sees a bad release once it is in there, and by then it
+has been installed.
+
+```
+An install without a lockfile, or an update, brings MALWARE today:
+  acme-settings ^0.2.0  package.json
+      npm gives 0.2.2 for that today, and it is listed as malware (MAL-2026-1). There is no record of
+      malware for 0.2.0, nor for 0.9.0, the newest: ask for exactly one of them.
+```
+
+depquiet asks OSV.dev which of the packages in your `package.json` files and your Python requirements have a record of malware. For
+those it works out the version that npm or pip would choose today, and looks that one up. In December 2026 we compared its choice
+with npm's own code on 12,512 ranges of 60 packages, and there was one difference, in a kind of tag that it does not read.
+
+This is rare, and most useful in the hours of an attack. We also tried it with the main `package.json` of 9,730 public
+repositories: none of their ranges got malware, and there was no false alarm.
+
+When something contradicts the record ([Reports that may be false alarms](malware.md#reports-that-may-be-false-alarms)), the report
+says what, and the exit code does not change.
+
+## Accounts of GitHub that are not there
+
+```
+Your files use addresses of GitHub whose account is not there:
+  acme-dev/tool  README.md:14, src/acme/audio.py:88
+      GitHub sends it to acme/tool today, until somebody registers acme-dev. Write acme/tool, with a
+      commit after it.
+  acme-labs/kit  docs/install.md:20
+      There is no account acme-labs, and no such repository.
+Whoever registers the account and makes a repository with that name puts their code in every place
+that uses the address. GitHub keeps some old addresses from being used again, and that cannot be
+seen from outside.
+```
+
+It looks at what installs, runs or downloads something: `git+https://github.com/...` in requirements, documents and the messages
+of your code, `git = "https://github.com/..."` in a TOML file, `git clone`, `curl` and `wget`, the actions of your workflows, the
+hooks of pre-commit, and `github:acme/tool` for npm. Also the plugins and the skills of coding agents, because an agent does what
+is written in them: `claude plugin marketplace add acme/tool`, `npx skills add acme/tool`, `gemini extensions install https://...`.
+A link that people only read is not one of these.
+
+An address with a whole commit (40 letters and numbers) is left out: nobody can make another repository that has the same commit.
+A tag or a branch is not enough, because whoever has the repository chooses what they are.
+The actions of a workflow that is in the [lock file of GitHub
+Actions](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles) are left out too: it has the number of
+each repository and of its owner, and GitHub compares them in every run.
+
+It asks GitHub two things, and needs no token: where the address leads, and, when that is to somebody else or nowhere, whether the
+account of the address is still there.
+
+- **The account is not there.** That is in the report, and the exit code is `1`.
+- **The account is there, and GitHub sends the address to another one.** Most of the time somebody gave the repository to an
+  organization. It is named at the end, and does not change the exit code. Write the new address. When the account is newer than
+  your file, somebody took the name, and that is [another part of the report](#accounts-of-github-that-are-newer-than-your-files).
+- **The account is there, and the repository is not.** Only that account can make it, or it is private. It is named at the end.
+
+Not every one of these can be attacked. GitHub
+[never gives some of the old addresses again](https://docs.github.com/en/account-and-profile/reference/username-reference): those
+with an action of its Marketplace, or with more than 100 clones or 100 uses in GitHub Actions in the week before the account changed
+its name. The name of a deleted account is
+[free after 90 days](https://docs.github.com/en/account-and-profile/reference/personal-account-reference). In all these cases the
+address in your file is wrong anyway.
+
+GitHub hides some accounts, for example for spam. Their page answers 404, as if nobody had the name, but nobody can take it.
+depquiet does not count those: it asks for the picture of the account (`https://github.com/acme.png`), and they still have one.
+
+## Accounts of GitHub that are newer than your files
+
+```
+Your files had these addresses of GitHub before somebody made the account:
+  acme-dev/tool  README.md:14
+      The account acme-dev was made on 17 November 2026. GitHub sends the address to acme/tool until
+      they make a repository called tool.
+  acme-labs/kit  docs/install.md:20
+      The account acme-labs was made on 3 June 2026, and the repository on the same day. It is not
+      what was there before.
+Whoever has one of these accounts decides what is at that address. It can be the same people, who
+keep their old name so that nobody else gets it, and that cannot be seen from outside. Write the new
+address, with a commit after it, or take it out. If you know whose the account is, use --accept.
+```
+
+When somebody has taken the old name already, the account is there and the address works, so a tool that asks whether the account
+exists sees no problem. The date gives it away: **your file had the address before the account was made**.
+
+depquiet finds out when each account was made, and looks in the history of your project whether the file had the address the day
+before. When a repository is at that address, it looks at its date in the same way. If the file did not have the address before the
+repository was made, that is the one that it means: its owner brought it to the new account, or somebody wrote the address again.
+
+- **With a token** in `GITHUB_TOKEN`, `GH_TOKEN` or `DEPQUIET_GITHUB_TOKEN`, the API of GitHub says the day of every account and of
+  every repository. The token needs no permission. If it is not good any more, the report names the accounts without a date.
+- **Without one**, it knows the month, and only for the accounts whose repository is not at the address any more. The address of the
+  picture has the number of the account, and the numbers go up with time: we compared them with the dates of 14,000 accounts.
+
+It needs the whole history of the project. In GitHub Actions, give `actions/checkout` the option `fetch-depth: 0`.
+
+## Your packages that are not published yet
+
+A new package is in your repository long before its first release, with its name. Whoever reads it can take that name on PyPI or
+npm. You find out the day of the release, when the upload fails. And if one of your packages that people already install asks for
+the new one, its next release sends them to a stranger.
+
+```
+Your project makes these packages, and they are not on PyPI yet:
+  acme-office-fast  packages/fast/pyproject.toml
+      Nobody has that name on PyPI. acme-office asks for it, so its next release sends people there.
+Whoever reads your repository can take a name before you do, and a pending publisher of PyPI does
+not keep it. Publish a first version soon. If a package is not for PyPI, say so with the classifier
+"Private :: Do Not Upload".
+```
+
+Setting up the release does not keep the name:
+
+- PyPI's documentation says that a pending publisher
+  [does not reserve it](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) until it is used.
+- npm only sets up trusted publishing for [a package that is there](https://docs.npmjs.com/cli/v11/commands/npm-trust), so
+  somebody has to publish the first version by hand.
+
+Most of the packages in a repository are never published (examples, fixtures, applications), and few of them say so. That is why
+it only reports one when another package of the same repository is on that registry, and it
+
+- says that it comes from this repository (`repository` in `package.json`, `project.urls` in `pyproject.toml`) or has a
+  `publishConfig`, and in Python also has classifiers;
+- or, in Python, is in what a package of yours that is on PyPI asks for, except in its dependency groups.
+
+It leaves out the ones that say that they are private (`"private": true`, `Private :: Do Not Upload`, `package = false` in uv,
+`package-mode = false` in Poetry), the extensions of VS Code, and the folders of tests, documents, examples and templates.
+
+This does not change the exit code, because nobody asks for the name yet. When one of your documents already says to install it,
+it is reported there, and the exit code is `1`.
+
+When somebody has the name on PyPI without a release, the report says so. PyPI does not tell who it is: look whether it is you.
+
+## The names of your packages without the scope
+
+`@acme/tool` can only be published by acme. `tool` can belong to anybody, and it is what a person or a coding agent installs when
+they forget the scope. Your documents can be right and it happens all the same. Whoever goes after the users of a company takes
+these names, and also the ones of its programs: `npx acme-run` asks npm for `acme-run` where `@acme/kit` is not installed.
+
+npm lists the packages of a scope, so this needs no repository:
+
+```bash
+uvx depquiet names --scope @acme
+```
+
+```
+These are names of @acme without the scope, and they were malware:
+  acme-wallet  @acme/acme-wallet
+      It is listed as malware (MAL-2026-0000). Its first release was of 3 June 2026, and npm has the
+      name since 4 June 2026.
+
+These too, and somebody took them, without the scope, after the package was there:
+  acme-run  a program of @acme/kit
+      Somebody has it since 3 June 2026 (somebody). It says: "A small test package." It runs something
+      when it is installed.
+Most of the time that is a project with the same name, or somebody who protects it. Look at each
+one, and use --accept for the ones that are fine. Do not install one to see what it does.
+
+12 names that nobody has, and that anybody could take. They are not listed here, because a log can
+be public: --json has them. npm does not allow to take names only to keep them, so ask its support
+for the ones that worry you, and write the whole name in your documents.
+Older than the package, and of other people: kit, tool.
+Looked at 16 names of 14 packages of @acme. Nothing was installed or run.
+```
+
+- A name is reported when its first release came **after** the one of your package, and it is not yours: neither the accounts nor
+  the owner of the repository are the ones of any package of the scope.
+- It is a question, not an accusation: a project can have the same name by chance. Look first at the ones that are new, that say
+  nothing about themselves, or that run something when they are installed.
+- The exit code is `1` when there is one that you did not `--accept`. Once a week in CI, it tells you in the first days:
+  `depquiet names --scope @acme --accept kit`.
+- It makes one or two questions for each package. For a scope with thousands of packages it takes some minutes.
+
+If one looks bad, do not install it. Tell npm: its page has a button called **Report malware**.
+
+## Your list of plugins
+
+Does your program install plugins, themes or extensions from a list of repositories of GitHub? Then each address of that list has
+the trust of your program. When the author of a plugin changes the name of the account, the entry goes on working and nobody looks
+at it. Whoever registers the old name and makes a repository called the same is in your list, and gets the people who install that
+plugin, and often the ones who already have it, with the next update.
+
+```bash
+uvx depquiet names --catalog plugins.json
+uvx depquiet names --catalog plugins/      # every file of a folder
+```
+
+```
+plugins.json: the account of 2 of its repositories is not on GitHub:
+  acme-dev/tool  line 120
+      GitHub sends it to acme/tool today.
+  acme-labs/theme  line 304
+      There is no such repository either.
+Whoever registers one of these accounts and makes a repository with that name is in your list, and
+gets the people who install from it. Write the new address, or take the entry out. GitHub keeps some
+old addresses from being used again, and that cannot be seen from outside.
+
+1840 repositories, and asked GitHub about 1102 accounts. Nothing was downloaded or run.
+```
+
+It reads every address of GitHub in the file, in any format, and in JSON also `"repo": "acme/tool"` and a list such as
+`["acme/tool", "acme/other"]`. The exit codes are the ones [below](#options-and-exit-codes).
+
+Give it a token of yours when the list is long. With one it asks the API of GitHub about 200 accounts at a time, and the token needs
+no permission. It is sent only to `api.github.com`.
+
+```bash
+GITHUB_TOKEN=$(gh auth token) uvx depquiet names --catalog plugins.json
+```
+
+Without a token it asks the server of the downloads whether each repository is still where the list says, which takes about 3
+minutes for 4,000 accounts, and then asks for the picture of each account that is left. GitHub answers only some tens of those
+questions to a connection before it stops for a while. Then depquiet says which accounts it could not check, and the exit code is 2.
+
+- Run it on your computer or in a private repository first: the log of a public CI tells everybody which accounts are free.
+- Run it in the git repository of the list, with its whole history. Then it also says which accounts somebody made
+  [after you had their address](#accounts-of-github-that-are-newer-than-your-files).
+- A free name can also go to somebody who gives it to an older account, and then no date says it. To be safe from that too, keep the
+  [number of each repository](https://docs.github.com/en/rest/repos/repos#get-a-repository) (`id`) in the list, and compare it
+  before you take a new release. A commit is safe as well.
+
+## What to do
+
+- **A dependency asks for it.** Tell its maintainers. Until they fix it, ask for the version that you need
+  (`acme-office[slides]>=3`): then the installation fails, and you do not get an old release without knowing.
+- **It comes from your own index.** Do not let PyPI take part. In pip, use `--index-url` with an index that has everything,
+  not `--extra-index-url`. In uv, name the index in `tool.uv.sources` and give it `explicit = true`. In Poetry, give the
+  dependency its `source`.
+- **Your package on PyPI asks for it.** Publish what is missing, or take it out of the extras. What is only for you can go in a
+  dependency group, which is not published.
+- **A command or a message is wrong.** Correct the name.
+- **A message names a package that only your company has.** Take the name on PyPI with an empty package and a low version, or say
+  in the message where to get it.
+- **A range brings malware.** Ask for exactly a version that has no record, write the lockfile again, and look in it for the bad one.
+  If it was installed somewhere, treat that computer as compromised.
+- **A command has the right name, but the package is not published.** Publish it, or register the name before you write it in a
+  document. If the program is part of another package, name that one: `npx --package=@acme/cli acme-tool`,
+  `uvx --from acme-cli acme-tool`.
+- **A new package of yours is not published yet.** Publish a first version that works, even if it is small, as soon as its code is
+  public. npm and PyPI do not allow empty packages that are only there to hold a name.
+- **An optional part of a package is not there.** Tell its maintainers in private. Until they publish it, `npm install
+  --omit=optional` leaves out all the optional ones, if you do not need any.
+- **It is almost empty.** If it was only on your own index, treat it as one that PyPI does not have: do not let PyPI take part. If
+  a dependency asks for it, tell its maintainers in private, since they may not know that somebody has it.
+- **Somebody took it after you.** Do not install it to see what it does. Take the name out of your files, or write there where the
+  real one is (`acme-tool @ git+https://...`). Then write to [PyPI's security team](https://pypi.org/security/) in private, with
+  the date of your guide and the one of the package.
+
+- **An account of GitHub is not there.** Write the new address, and a whole commit after it: `git+https://github.com/acme/tool@` and
+  the 40 letters and numbers. If the account is yours and you changed its name, take the old one again, for example as an
+  organization, and make no repository there: the old addresses go on working. If it is in somebody else's project, tell them in
+  private.
+- **An account of GitHub is newer than your file.** Write the new address, and a whole commit after it. If the account leads
+  nowhere else, do not install what is there now to see what it is. When you know that the same people have it, use `--accept`.
+- **An action of your workflows is at an old address.** Write the new one, and then `gh actions-lock` writes the
+  [lock file](https://docs.github.com/en/actions/how-tos/secure-your-work/lock-workflow-dependencies), so that it does not happen
+  again.
+- **It was malware.** Correct the name today: npm keeps the old one, so you can do it in public. Then look for the old package where
+  people followed your files in those days: `npm ls acme-deploy`, the lockfiles, `~/.npm/_npx`, the logs of the CI. If it was
+  installed, take the secrets of that computer as known, and change them.
+
+Do not register a name that is not yours, not even to protect it: a researcher who did it to prove the point
+[lost his PyPI account](https://sensepost.com/blog/2025/depscanner-find-orphaned-packages-before-the-bad-guys-do/). If the
+name is in somebody else's package, write to them and to [PyPI's security team](https://pypi.org/security/) in private: an
+open issue tells everybody which name is free.
+
+## Options and exit codes
+
+```bash
+depquiet names                       # this project
+depquiet names ../other --exclude 'docs/*'
+depquiet names --accept acme-print   # you know whose it is
+depquiet names --accept acme/tool    # the same for a repository of GitHub
+depquiet names --json                # every name, also where the report says "and 5 more"
+depquiet names --scope @acme         # no project: the names of the packages of @acme without the scope
+depquiet names --catalog plugins.json  # no project: the accounts of a list of repositories
+```
+
+`--exclude` is for the files with install commands. It can be repeated, and `--accept` too.
+
+| Exit code | |
+|:--|:--|
+| `0` | PyPI and npm have every name that you ask for, none of the packages is almost empty, was taken after you or is malware, and every account of GitHub is there and is older than its address in your files |
+| `1` | there is one that they do not have, that is almost empty, that somebody took after you, that npm took away as malware, or that brings malware today, or an address of GitHub whose account is not there or is newer than your file |
+| `2` | none among those that it could check, and there is something that it could not: there was no answer about a name, git, GitHub or OSV.dev did not answer, a file cannot be read, or there is nothing to look at |
+
+What it could not check is listed as `NOT CHECKED`.
+
+## What it does not see
+
+- PyPI and npm block some names, and from outside a blocked name looks like one that nobody has. depquiet only knows some
+  cases, and says so: the names of Python's own modules, and the ones that are too similar to a package that exists (another
+  hyphen, and on PyPI `l` or `1` instead of `i` too). On npm `acme-tool` is also too similar to `@acme/tool`: that is how it
+  [answered commitlint](https://github.com/conventional-changelog/commitlint/pull/5260) in December 2026. npm does not say
+  everything that it compares, so take these as very probable, and not as a promise.
+- A release that only has source code often does not say what it asks for. Those are listed.
+- The settings of your computer, such as `pip.conf` or `UV_INDEX_URL`. If a name comes from an index that only they know, it is
+  reported as one that PyPI does not have, which is true.
+- Conda's files, a `Pipfile`, and what a `setup.py` computes.
+- The older release that it names is the newest that does not ask for the missing name. pip and uv can go further back for other
+  reasons.
+- The other dependencies of the packages of npm. When one of them is not there, npm fails and says which one. And the malware that
+  a dependency of your dependencies would bring: write the lockfile without running anything (`npm install --package-lock-only
+  --ignore-scripts`), and run `depquiet` on it.
+- For the malware of the next install: the versions in pnpm's catalogs, the ranges of a version before its release
+  (`^1.0.0-beta.1`), what `npx` runs, and malware that nobody has reported yet.
+- The lockfiles of pnpm, Yarn and Bun. With those, it only looks at the optional parts of the packages in your `package.json`.
+- For GitHub: an address that is put together with variables, `"acme/tool"` without `github:` in a `package.json`, submodules, the
+  modules of Go and Terraform, and GitLab and the others. It only reads your files, not the ones of your dependencies.
+- An account of GitHub that got the name later but is older than your file: somebody can give a free name to an account that they
+  already have. And, without a token, a repository that somebody made again at the same address.
+- Names that only show where the real one goes, such as `my-package`, are not reported when nobody has them. On npm they are, when
+  somebody took them after your files or they were malware. On PyPI they are left out.
+- A new package of yours, when no other package of the repository is on that registry, or when it says nothing of where it comes
+  from. The ones that only have a `setup.py` or a `setup.cfg` are only seen when another one of yours asks for them.
+- The almost empty packages are only looked for on PyPI. The names that somebody took after you, on npm, are not looked for among
+  the packages with a very long history, which have hundreds of releases.
+- PyPI does not say from when to when somebody had a name that it removed. There the report only has the record of the malware.
+- A name that somebody took more than a year ago, if there is something inside the package, one that is in a command of more than
+  one line, or a file that was renamed: git then only knows since when it has its new name.
+
+## Other tools
+
+[Safe Chain](https://github.com/AikidoSec/safe-chain) stands between you and npm, pip and others, and stops malware while you
+install. It also sees the dependencies of your dependencies, on the computers that have it. depquiet reads your files, and
+needs nothing installed.
+
+These look at the names in your own files, some of them for npm too: [confused](https://github.com/visma-prodsec/confused),
+[DustiLock](https://github.com/Checkmarx/dustilock), [Confusion Hunter](https://pypi.org/project/confusion-hunter/) and
+[ghostpkg](https://pypi.org/project/ghostpkg/), which also reads the commands in your `README.md` and is made for the names that an
+AI invents. [Depscanner](https://sensepost.com/blog/2025/depscanner-find-orphaned-packages-before-the-bad-guys-do/) does it with the
+repositories of an organization. I found none that also reads what your dependencies ask for, what your own release on PyPI
+sends its users to, or what an MCP configuration starts. If you know one, [tell me](https://github.com/samuelrojas-dev/depquiet/issues) and I will name it here.
+
+For the accounts of GitHub, [ChainJacking](https://github.com/checkmarx/chainjacking) and
+[gobelin](https://github.com/boost-rnd/gobelin) look at the modules of Go. GitHub explains the problem, which is known as
+repo-jacking, [in its blog](https://github.blog/security/supply-chain-security/how-to-stay-safe-from-repo-jacking/).
+
+CloudSEK looked at [every package of npm](https://cloudsek.com/blog/namesake-npm-3852-unclaimed-package-names-supply-chain-risk) and
+found 3,852 such names (December 2026). Dmitry Protsenko counted
+[the names that were deleted from PyPI](https://dev.to/protsenko/revival-hijacking-how-deleted-pypi-packages-become-threats-13jk)
+and that anybody could take (2025).

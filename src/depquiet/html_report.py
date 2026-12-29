@@ -16,8 +16,9 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from depquiet import malware
 from depquiet.assessment import assess_finding, decision_trace_to_json
-from depquiet.models import FilterReason, ScanResult, TriageResult, epss_percent
+from depquiet.models import FilterReason, ScanResult, TriageResult, advisory_url, epss_percent
 
 
 def render_html(result: ScanResult) -> str:
@@ -39,6 +40,8 @@ def render_html(result: ScanResult) -> str:
     if not result.scanned:
         status = "Scan incomplete"
         context = f"<p>{_esc(result.note or 'The scan could not be completed.')}</p>"
+    elif not result.results and result.partial:
+        status = "No alerts, but not everything was scanned"
     elif not result.results:
         status = "✓ All clear"
         badge_class = "badge-ok"
@@ -47,6 +50,14 @@ def render_html(result: ScanResult) -> str:
             f"{action_count} action required" if action_count else "No action-priority findings"
         )
         context = "<p>Priorities guide triage. Product impact remains under investigation.</p>"
+    if result.malware:
+        found = ", ".join(malware.releases(tr.vuln for tr in result.malware))
+        status = "Malware in your dependencies"
+        context = f"<p>🦠 <strong>Malware: {_esc(found)}.</strong> {_esc(malware.ADVICE)}</p>"
+    if result.scanned and result.partial and result.note:
+        context += f"<p>{_esc(result.note)}</p>"
+    if result.counts_text:
+        context += f"<p>{_esc(result.counts_text)}.</p>"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -101,6 +112,10 @@ def render_html(result: ScanResult) -> str:
 
 {_build_action_section(result)}
 
+{_build_not_checked_section(result)}
+
+{_build_fixed_section(result)}
+
 {_build_review_section(result)}
 
 {_build_filtered_section(result, reason_rows)}
@@ -145,6 +160,47 @@ _SEVERITY_ORDER = ["critical", "high", "moderate", "low", "info", "unknown"]
 def _esc(text: str) -> str:
     """HTML-escape a string."""
     return html.escape(text, quote=True)
+
+
+def _build_not_checked_section(result: ScanResult) -> str:
+    """The locked packages with no release that an advisory can be compared with."""
+    if not result.not_checked:
+        return ""
+    rows = ""
+    for one in result.not_checked:
+        links = ", ".join(
+            f'<a href="{_esc(url)}">{_esc(name)}</a>' for name, url in one.links().items()
+        )
+        severity = f" ({_esc(one.severity)})" if one.severity else ""
+        rows += (
+            f"<li><strong>{_esc(one.package)}</strong>{severity}: {_esc(one.why)} {links}</li>\n"
+        )
+    return f"""<section class="findings">
+  <h2>Not checked</h2>
+  <p>These packages have no release to compare. Read these advisories by hand.</p>
+  <ul>
+{rows}  </ul>
+</section>"""
+
+
+def _build_fixed_section(result: ScanResult) -> str:
+    """The packages without a release to compare whose code does not have some known bugs."""
+    if not result.checked_in_code:
+        return ""
+    rows = ""
+    for one in result.checked_in_code:
+        rows += f"<li><strong>{_esc(one.package)}</strong>, from {_esc(one.source)}\n<ul>\n"
+        for name, reading in one.readings:
+            advisory = f'<a href="{_esc(advisory_url(name))}">{_esc(name)}</a>'
+            fix = f'<a href="{_esc(reading.fix)}">the fix</a>'
+            rows += f"<li>{advisory}: {_esc(reading.text)} ({fix})</li>\n"
+        rows += "</ul></li>\n"
+    return f"""<section class="findings">
+  <h2>Checked in the code</h2>
+  <p>These packages have no release to compare. Their code does not have these bugs.</p>
+  <ul>
+{rows}  </ul>
+</section>"""
 
 
 def _build_findings_json(result: ScanResult) -> str:
@@ -196,6 +252,9 @@ def _build_reason_rows(result: ScanResult) -> str:
         FilterReason.LOW_EPSS: "Low EPSS score",
         FilterReason.COMMUNITY_TEMPLATE: "Community template match",
         FilterReason.IGNORED: "Suppressed (.depquiet-ignore)",
+        FilterReason.OUTSIDE_RANGE: "Outside GitHub's own range",
+        FilterReason.WRONG_PACKAGE: "Advisory is about another product",
+        FilterReason.FIXED_IN_CODE: "Its code does not have the bug",
     }
 
     rows = []
@@ -264,8 +323,15 @@ def _finding_row(tr: TriageResult) -> str:
     cve_cell = _esc(tr.vuln.cve)
     if tr.vuln.url:
         cve_cell = f'<a href="{_esc(tr.vuln.url)}" target="_blank" rel="noopener">{cve_cell}</a>'
+    if tr.vuln.cve_id and tr.vuln.cve_id != tr.vuln.cve:
+        cve_cell += f'<br><small class="alias">{_esc(tr.vuln.cve_id)}</small>'
 
-    reasons = ", ".join(r.value.replace("_", " ") for r in tr.reasons) if tr.reasons else "—"
+    why = [r.value.replace("_", " ") for r in tr.reasons]
+    if tr.vuln.origin:
+        why.append(tr.vuln.origin)
+    reasons = ", ".join(why) or "—"
+    if tr.vuln.malware_doubt:
+        reasons = f"Malware? {tr.vuln.malware_doubt}"
 
     return (
         f"<tr>"
@@ -291,7 +357,7 @@ def _build_action_section(result: ScanResult) -> str:
     <table>
       <thead>
         <tr>
-          <th>CVE</th><th>Package</th><th>Severity</th>
+          <th>Advisory</th><th>Package</th><th>Severity</th>
           <th>EPSS</th><th>Fix</th><th>Reason</th>
         </tr>
       </thead>
@@ -313,7 +379,7 @@ def _build_review_section(result: ScanResult) -> str:
     <table>
       <thead>
         <tr>
-          <th>CVE</th><th>Package</th><th>Severity</th>
+          <th>Advisory</th><th>Package</th><th>Severity</th>
           <th>EPSS</th><th>Fix</th><th>Reason</th>
         </tr>
       </thead>
@@ -347,7 +413,7 @@ def _build_filtered_section(result: ScanResult, reason_rows: str) -> str:
       <table>
         <thead>
           <tr>
-            <th>CVE</th><th>Package</th><th>Severity</th>
+            <th>Advisory</th><th>Package</th><th>Severity</th>
             <th>EPSS</th><th>Fix</th><th>Reason</th>
           </tr>
         </thead>
@@ -493,7 +559,9 @@ header {
 .legend-count { color: var(--fg-muted); }
 
 /* Findings */
+.container > p { margin-bottom: 12px; }
 .findings { margin-bottom: 28px; }
+.findings ul { margin-top: 8px; padding-left: 20px; }
 .findings h2 {
   font-size: 1.1rem;
   margin-bottom: 12px;

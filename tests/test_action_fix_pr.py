@@ -156,6 +156,51 @@ def test_run_step_applies_the_plan_on_a_schedule(shell_env) -> None:  # noqa: F8
     args = json.loads(Path(env["CALLS"]).read_text().splitlines()[0])
     assert "--apply" in args and "--fix-plan-report" in args
     assert _outputs(env)["fix_report"].endswith("fix-pr.md")
+    assert "--raise-python-floor" not in args
+
+
+def test_run_step_raises_the_python_floor_only_when_asked(shell_env) -> None:  # noqa: F811
+    _, env = shell_env
+    env.update(
+        INPUT_FIX_PR="true",
+        INPUT_FIX_PR_RAISE_PYTHON_FLOOR="true",
+        GITHUB_EVENT_NAME="schedule",
+        SCAN_EXIT="0",
+    )
+    _run_step("Run depquiet", shell_env)
+    args = json.loads(Path(env["CALLS"]).read_text().splitlines()[0])
+    assert "--raise-python-floor" in args and "--apply" in args
+    assert "--fix-filtered" not in args
+
+
+def test_run_step_fixes_filtered_alerts_only_when_asked(shell_env) -> None:  # noqa: F811
+    _, env = shell_env
+    env.update(
+        INPUT_FIX_PR="true",
+        INPUT_FIX_PR_INCLUDE_FILTERED="true",
+        GITHUB_EVENT_NAME="schedule",
+        SCAN_EXIT="0",
+    )
+    _run_step("Run depquiet", shell_env)
+    args = json.loads(Path(env["CALLS"]).read_text().splitlines()[0])
+    assert "--fix-filtered" in args
+
+
+def test_run_step_passes_the_test_command_as_one_argument(shell_env) -> None:  # noqa: F811
+    _, env = shell_env
+    command = 'pytest -x -k "not slow"; echo $HOME'
+    env.update(INPUT_FIX_PR="true", INPUT_FIX_PR_TEST=command, GITHUB_EVENT_NAME="schedule")
+    env["SCAN_EXIT"] = "0"
+    _run_step("Run depquiet", shell_env)
+    args = json.loads(Path(env["CALLS"]).read_text().splitlines()[0])
+    assert args[args.index("--test") + 1] == command
+
+
+def test_run_step_runs_no_test_command_unless_given(shell_env) -> None:  # noqa: F811
+    _, env = shell_env
+    env.update(INPUT_FIX_PR="true", GITHUB_EVENT_NAME="schedule", SCAN_EXIT="0")
+    _run_step("Run depquiet", shell_env)
+    assert "--test" not in json.loads(Path(env["CALLS"]).read_text().splitlines()[0])
 
 
 def test_fix_pr_step_is_guarded() -> None:
@@ -169,7 +214,7 @@ def test_project_without_uv_lock_says_fix_pr_needs_uv(repo) -> None:
     (project / "uv.lock").unlink()
     result = _run_step("Open fix pull request", shell)
     assert result.returncode == 0
-    assert "fix-pr works on uv and Poetry projects" in result.stdout
+    assert "fix-pr works on uv, Poetry and npm projects" in result.stdout
     assert _git(remote, "branch", "--list") == ""
 
 
@@ -195,3 +240,61 @@ def test_poetry_project_commits_poetry_lock(repo) -> None:
         "apps/client portal/poetry.lock",
         "apps/client portal/pyproject.toml",
     ]
+
+
+def test_npm_project_commits_package_json_and_its_lock(repo) -> None:
+    work, project, remote, _, shell = repo
+    (project / "uv.lock").unlink()
+    (project / "pyproject.toml").unlink()
+    (project / "package.json").write_text('{"dependencies": {"express": "4.19.2"}}\n')
+    (project / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+    _git(work, "add", "-A")
+    _git(work, "commit", "-q", "-m", "npm project")
+    (project / "package.json").write_text(
+        '{"dependencies": {"express": "4.22.3"}, "overrides": {"a": {"b": "1.0.1"}}}\n'
+    )
+    (project / "package-lock.json").write_text('{"lockfileVersion": 3, "x": 1}\n')
+    (project / "notes.txt").write_text("unrelated local change\n")
+    result = _run_step("Open fix pull request", shell)
+    assert result.returncode == 0, result.stderr
+    pushed = _git(remote, "show", "--name-only", "--format=%s", "depquiet/security-fixes")
+    assert sorted(pushed.splitlines()[2:]) == [
+        "apps/client portal/package-lock.json",
+        "apps/client portal/package.json",
+    ]
+
+
+def test_a_new_run_replaces_depquiets_own_branch(repo) -> None:
+    _, project, remote, _, shell = repo
+    _apply(project)
+    assert _run_step("Open fix pull request", shell).returncode == 0
+    (project / "uv.lock").write_text('name = "requests"\nversion = "2.33.1"\n')
+    result = _run_step("Open fix pull request", shell)
+    assert result.returncode == 0, result.stderr
+    shown = _git(remote, "show", "depquiet/security-fixes:apps/client portal/uv.lock")
+    assert "2.33.1" in shown
+
+
+def test_a_maintainers_commit_on_the_branch_is_kept(repo, tmp_path) -> None:
+    """End-to-end review (2026-11-27): each run force-pushed the branch, so a commit a
+    maintainer added to the pull request (a test fix, say) was lost on the next run."""
+    _, project, remote, _, shell = repo
+    _, env = shell
+    _apply(project)
+    assert _run_step("Open fix pull request", shell).returncode == 0
+    other = tmp_path / "maintainer"
+    _git(tmp_path, "clone", "-q", "-b", "depquiet/security-fixes", str(remote), str(other))
+    _git(other, "config", "user.email", "maintainer@example.com")
+    _git(other, "config", "user.name", "maintainer")
+    (other / "apps" / "client portal" / "notes.txt").write_text("adjusted a test\n")
+    _git(other, "commit", "-q", "-am", "test: adjust for requests 2.33")
+    _git(other, "push", "-q", "origin", "depquiet/security-fixes")
+    Path(env["GH_CALLS"]).unlink(missing_ok=True)
+    (project / "uv.lock").write_text('name = "requests"\nversion = "2.33.1"\n')
+    result = _run_step("Open fix pull request", shell)
+    assert result.returncode == 0, result.stderr
+    assert "has a commit depquiet did not make (test: adjust for requests 2.33)" in result.stdout
+    tip = _git(remote, "log", "-1", "--format=%ae %s", "depquiet/security-fixes")
+    assert tip == "maintainer@example.com test: adjust for requests 2.33"
+    assert _gh_calls(env) == []
+    assert TOKEN not in result.stdout + result.stderr

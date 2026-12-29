@@ -36,6 +36,7 @@ _IMPORTER_SECTIONS = {
 # Peer dependencies are edges too: the resolved peer is installed alongside.
 _EDGE_SECTIONS = {"dependencies", "optionalDependencies", "peerDependencies"}
 _VERSION = re.compile(r"^\d+\.\d+")
+_RUNTIME = re.compile(r"^(node|deno|bun)@runtime:(\d+\.\d+\.\d+[\w.+-]*)$")
 # ``alias: real-name@1.2.3`` (v9) or ``alias: /real-name@1.2.3`` / ``/real-name/1.2.3``.
 _ALIAS_TARGET = re.compile(r"^/?((?:@[^/@\s(]+/)?[A-Za-z_][^/@\s(]*)[@/]\d")
 
@@ -50,6 +51,8 @@ class PnpmLock:
     importers: dict[str, dict[str, bool]] = field(default_factory=dict)
     # package name -> names it depends on (union over its locked versions)
     edges: dict[str, set[str]] = field(default_factory=dict)
+    # (runtime, version) pnpm downloads itself (``node@runtime:22.10.0``): not registry packages
+    runtimes: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _unquote(text: str) -> str:
@@ -97,6 +100,39 @@ def _package_identity(key: str) -> tuple[str, str]:
     return name, version
 
 
+def _join_explicit_keys(lines: list[str]) -> list[str]:
+    """``? key`` then ``: value`` -> ``key: value``.
+
+    YAML writes a key longer than 1,024 characters as an explicit key, and pnpm does so for
+    snapshot keys with deeply nested peer suffixes (hashicorp/design-system, cloudflare/cf,
+    December 2026). Each such key fits on its ``?`` line.
+    """
+    out: list[str] = []
+    pending: tuple[int, str] | None = None
+    for raw in lines:
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+        if pending is not None and stripped and not stripped.startswith("#"):
+            key_indent, key = pending
+            pending = None
+            if indent == key_indent and stripped.startswith(":"):
+                rest = stripped[1:].strip()
+                out.append(" " * indent + key + ":")
+                if rest:
+                    # ``: dependencies:`` opens the value's block mapping on the same line;
+                    # its first key belongs one level deeper.
+                    out.append(" " * (indent + 2) + rest)
+                continue
+            raise ValueError(f"unsupported pnpm lock line: {raw.strip()[:80]!r}")
+        if stripped.startswith("? "):
+            pending = (indent, stripped[2:].strip())
+            continue
+        out.append(raw)
+    if pending is not None:
+        raise ValueError("unsupported pnpm lock: an explicit key without a value")
+    return out
+
+
 def parse_pnpm_lock(path: Path) -> PnpmLock:
     lock = PnpmLock()
     seen: set[tuple[str, str]] = set()
@@ -104,7 +140,8 @@ def parse_pnpm_lock(path: Path) -> PnpmLock:
     entry = ""  # importer path, or package name for packages/snapshots
     sub = ""  # section inside the entry
     dep = ""  # importer dependency whose details follow
-    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    lines = _join_explicit_keys(path.read_text(encoding="utf-8").splitlines())
+    for number, raw in enumerate(lines, 1):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         if raw.startswith("---"):
@@ -134,6 +171,9 @@ def parse_pnpm_lock(path: Path) -> PnpmLock:
                 entry = key
                 lock.importers.setdefault(entry, {})
             else:
+                runtime = _RUNTIME.match(key)
+                if runtime and runtime.groups() not in lock.runtimes:
+                    lock.runtimes.append((runtime.group(1), runtime.group(2)))
                 entry, version = _package_identity(key)
                 if entry and version and (entry, version) not in seen:
                     seen.add((entry, version))

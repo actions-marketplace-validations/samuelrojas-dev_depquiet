@@ -27,6 +27,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from depquiet import malware
 from depquiet.models import Severity, Vulnerability
 
 
@@ -87,7 +88,8 @@ class NpmAuditParser:
 
         raw_vulns = audit_json.get("vulnerabilities", {})
         for pkg_name, pkg_data in raw_vulns.items():
-            severity = Severity.from_str(pkg_data.get("severity", "moderate"))
+            measured = Severity.parse(pkg_data.get("severity"))
+            severity = measured or Severity.MODERATE
             is_direct = pkg_data.get("isDirect", False)
             is_dev = pkg_name in dev_packages
 
@@ -117,6 +119,7 @@ class NpmAuditParser:
                 fix_available = pkg_data.get("fixAvailable", False)
                 fix_version = ""
                 fix_package = ""
+                fix_in_range = fix_available is True
                 if isinstance(fix_available, dict):
                     fix_version = fix_available.get("version", "")
                     if fix_available.get("name", pkg_name) != pkg_name:
@@ -145,10 +148,12 @@ class NpmAuditParser:
                         package=pkg_name,
                         version=advisory_range,
                         severity=severity,
+                        severity_known=measured is not None,
                         title=title,
                         url=url,
                         fix_version=fix_version,
                         fix_package=fix_package,
+                        fix_in_range=fix_in_range,
                         is_direct=is_direct,
                         is_dev=is_dev,
                         depth=0 if is_direct else 1,
@@ -157,6 +162,8 @@ class NpmAuditParser:
                         components=components,
                         component_notes=component_notes,
                         component_resolution_complete=resolution_complete,
+                        malware=malware.marked([cve], entry.get("cwe"), title),
+                        every_release=advisory_range.replace(" ", "") in malware.ANY_VERSION,
                     )
                 )
 

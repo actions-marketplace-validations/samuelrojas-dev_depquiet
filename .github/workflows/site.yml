@@ -1,0 +1,62 @@
+# The page in site/. Every day it reads the packages that have a new version, so one that is fixed
+# leaves the shelf. It downloads them from PyPI and runs nothing from them.
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - site/**
+      - research/2026-12-default-models/**
+      - src/depquiet/data/ai_models.json
+      - .github/workflows/site.yml
+  pull_request: # builds it as on main, and publishes nothing
+    paths: *paths
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      pages: ${{ steps.pages.outputs.pages }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install . packaging
+      - run: python site/build.py --again --out dist
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+      - name: Is GitHub Pages on in the settings?
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "pages=$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_pages)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy

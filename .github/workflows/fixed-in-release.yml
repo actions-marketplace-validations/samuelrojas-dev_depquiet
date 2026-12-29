@@ -1,0 +1,80 @@
+# Weekly: for the advisories GitHub published in the last 30 days that cite one fix commit,
+# check that the release they call fixed contains that fix: by the commit's date, and by the
+# lines it adds against the published PyPI or npm package (corrections/fixed_in_release.py).
+# A third step checks the other end: whether a release older than a range's start already has
+# the code the fix removes (corrections/introduced_late.py, and introduced_late_tag.py for
+# Maven, Packagist and NuGet). A last step compares package names an advisory lists together
+# (corrections/twin_names.py).
+# Fails on a candidate not yet checked by hand. Reads the advisory database, two commits per
+# advisory (git fetch --depth 2) and the published packages as archives; runs none of them.
+name: fixed in release
+
+on:
+  schedule:
+    - cron: "17 16 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # with pipefail: a check that fails before "| tee" fails the job
+
+jobs:
+  fixed-in-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Clone the reviewed advisories
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/github/advisory-database "$RUNNER_TEMP/adb"
+          git -C "$RUNNER_TEMP/adb" sparse-checkout set advisories/github-reviewed
+      - name: Check the last 30 days
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/fixed_in_release.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: Check Maven, Packagist and NuGet against their release tags
+        if: always()
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/fixed_in_tag.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: Check whether an older release already has the vulnerable code
+        if: always()
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/introduced_late.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: Check whether an older release tag already has the vulnerable code
+        if: always()
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/introduced_late_tag.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: Check whether a release left out under one package name is covered under another
+        if: always()
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/twin_names.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: Check that the Go versions advisories name exist
+        if: always()
+        run: |
+          since=$(date -u -d '30 days ago' +%F)
+          python corrections/go_versions.py "$RUNNER_TEMP/adb" --since "$since" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"

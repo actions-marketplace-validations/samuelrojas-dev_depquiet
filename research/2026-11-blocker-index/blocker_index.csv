@@ -1,0 +1,14 @@
+blocker,repos,held_packages,advisories,repos_no_release_allows,repos_only_older_allows,held
+tensordict,2,1,32,0,2,virtualenv
+vllm,2,1,4,2,0,setuptools
+pandasai,1,1,53,1,0,pillow
+ansible-runner,1,13,51,0,1,azure-identity daphne djangorestframework dnspython mistune oauthlib pymongo pyzipper requests setuptools soupsieve twisted werkzeug
+google-cloud-bigtable,1,1,42,0,1,pillow
+camel-ai,1,3,10,1,0,datasets unstructured yt-dlp
+semgrep,1,3,8,1,0,mcp opentelemetry-api wcmatch
+social-auth-app-django,1,1,7,0,1,social-auth-core
+nemo-toolkit-asr,1,3,5,1,0,fsspec hydra-core lightning
+azureml-core,1,2,5,0,1,cryptography paramiko
+exp-mitmproxy,1,1,4,1,0,tornado
+argostranslate,1,1,1,1,0,stanza
+multi-storage-client,1,1,1,1,0,wcmatch

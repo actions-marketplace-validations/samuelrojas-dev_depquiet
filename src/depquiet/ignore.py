@@ -301,7 +301,9 @@ def apply_ignores(result: ScanResult, ignore_file: IgnoreFile) -> ScanResult:
             (
                 m
                 for m in (ignore_file.matches(i, tr.vuln.package) for i in tr.vuln.ids or [""])
-                if m is not None
+                # Malware is ignored by its advisory's id, never by a package's name: that
+                # entry was written for its vulnerabilities.
+                if m is not None and (m.cve or not tr.vuln.malware)
             ),
             None,
         )
@@ -331,7 +333,8 @@ def print_ignore_warnings(ignore_file: IgnoreFile) -> None:
         return
 
     print(
-        f"\n⚠️  {len(expired)} expired suppression(s) in {ignore_file.path}:",
+        f"\n⚠️  {len(expired)} expired {'suppression' if len(expired) == 1 else 'suppressions'} "
+        f"in {ignore_file.path}:",
         file=sys.stderr,
     )
     for entry in expired:

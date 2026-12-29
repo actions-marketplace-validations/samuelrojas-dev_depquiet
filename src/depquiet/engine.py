@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import re
 import shutil
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from itertools import chain
 from pathlib import Path
 from typing import Any, Protocol
 
+from depquiet import applications, elsewhere, forkread, malware, nolock
+from depquiet.corrections import wrong_package
 from depquiet.cve_aliases import resolve_cve_aliases
-from depquiet.depgraph import DependencyGraph
+from depquiet.depgraph import OTHER_ECOSYSTEMS, DependencyGraph
 from depquiet.filters.devdep import DevDepFilter
 from depquiet.filters.epss import EpssFilter
 from depquiet.filters.reachability import ReachabilityDecision, ReachabilityFilter
@@ -35,43 +39,38 @@ from depquiet.models import (
     Verdict,
     Vulnerability,
     WorkspaceEvidence,
+    first_items,
+    package_key,
 )
+from depquiet.npm_semver import match_npm_range
 from depquiet.parsers.dependabot import DependabotParser
+from depquiet.parsers.govulncheck import GovulncheckParser, is_govulncheck
 from depquiet.parsers.grype import GrypeParser
 from depquiet.parsers.npm import NpmAuditParser
-from depquiet.parsers.osv import OsvScanner, parse_osv_response, query_osv_batch
+from depquiet.parsers.osv import (
+    OWN_LOCKFILES,
+    OsvScanner,
+    osv_alerts,
+    other_lockfiles,
+    parse_lockfiles,
+)
 from depquiet.parsers.pip import PipAuditParser
 from depquiet.parsers.pnpm import PnpmAuditParser
-from depquiet.parsers.sarif import SarifParser
-from depquiet.parsers.sbom import SbomParser, is_cyclonedx, is_spdx
+from depquiet.parsers.sarif import SarifParser, code_findings
+from depquiet.parsers.sbom import SbomParser, is_cyclonedx, is_spdx, queryable
 from depquiet.parsers.snyk import SnykParser
 from depquiet.parsers.trivy import TrivyParser
 from depquiet.parsers.uv import UvAuditParser, adverse_note, is_uv_audit
 from depquiet.policy import Policy
 from depquiet.scanners import (
     ScanError,
+    not_on_pypi,
     run_npm_audit,
     run_pip_audit,
     run_pnpm_audit,
+    run_pypi_advisories,
     run_uv_audit,
 )
-
-
-def _osv_batch_query(
-    packages: list[tuple[str, str, str]],
-) -> list[Vulnerability]:
-    """Query OSV.dev for vulnerabilities matching SBOM packages."""
-    if not packages:
-        return []
-    vulns: list[Vulnerability] = []
-    for start in range(0, len(packages), 1000):
-        batch = packages[start : start + 1000]
-        try:
-            response = query_osv_batch(batch)
-            vulns.extend(parse_osv_response(response, batch))
-        except (OSError, ValueError) as e:
-            raise ScanError(f"could not query OSV.dev for the SBOM ({e}).") from e
-    return vulns
 
 
 class _Parser(Protocol):
@@ -110,30 +109,41 @@ _NATIVE_SCANNERS: dict[str, type[_Parser]] = {
 }
 
 
-def _unscanned_note(project: Path, pm: str | None) -> str:
+def _unscanned_note(project: Path, pm: str | None, lockfiles: list[str]) -> str:
     """Say which other ecosystem this run leaves out, never silently.
 
     One run audits one package manager. A repository with a web client and a
     Python service has two dependency sets, and a clean npm report says
-    nothing about the other.
+    nothing about the other. ``lockfiles``: the ones no native scanner reads.
     """
-    if pm not in _NATIVE_SCANNERS:
+    if pm not in _SCANNER_ECOSYSTEM:
         return ""
+    left = ""
+    if lockfiles:
+        left = f"{_were(lockfiles)} not scanned: leave out --scanner to scan everything."
     others = [
         name
         for name, parser in _NATIVE_SCANNERS.items()
         if _SCANNER_ECOSYSTEM[name] != _SCANNER_ECOSYSTEM[pm] and parser.detect(project)
     ]
     if not others:
-        return ""
-    labels = {"npm": "npm", "pnpm": "pnpm", "pip": "Python"}
-    return (
-        f"Only {labels[pm]} dependencies were scanned. This project also declares "
-        + " and ".join(labels[name] for name in others)
+        return left
+    declared = (
+        f"Only {_LABELS[pm]} dependencies were scanned. This project also declares "
+        + " and ".join(_LABELS[name] for name in others)
         + " dependencies; scan them with "
         + " / ".join(f"--scanner {name}" for name in others)
         + "."
     )
+    return f"{declared} {left}".strip()
+
+
+def _were(lockfiles: list[str]) -> str:
+    """``composer.lock was``, ``go.sum and Cargo.lock were``; no lockfile: the application."""
+    if not lockfiles:
+        return "The application itself was"
+    names = " and ".join(filter(None, [", ".join(lockfiles[:-1]), lockfiles[-1]]))
+    return f"{names} {'was' if len(lockfiles) == 1 else 'were'}"
 
 
 def _native_scanners(project: Path) -> list[str]:
@@ -152,14 +162,19 @@ def _native_scanners(project: Path) -> list[str]:
 _LABELS = {"npm": "npm", "pnpm": "pnpm", "pip": "Python", "uv": "Python"}
 
 
-def _scan_each(project: Path, scanners: list[str], **options: Any) -> ScanResult:
+def _scan_each(
+    project: Path, scanners: list[str], lockfiles: list[str], **options: Any
+) -> ScanResult:
     """Scan each ecosystem on its own and merge the reports.
+
+    ``lockfiles`` are the ones no native scanner reads (``composer.lock``), for OSV.dev.
 
     Every finding keeps the package manager that reported it, so fixes,
     manifests and finding identities stay per ecosystem. An ecosystem that
     could not be scanned is named in the note; the merged report counts as
     scanned only when at least one ecosystem was, and never hides the other.
     """
+    options["lockfiles"] = lockfiles
     parts = [(name, scan(project, scanner=name, **options)) for name in scanners]
     results: list[TriageResult] = []
     notes: list[str] = []
@@ -170,9 +185,10 @@ def _scan_each(project: Path, scanners: list[str], **options: Any) -> ScanResult
             results.append(finding)
         own = _strip_unscanned_note(part.note)
         if not part.scanned:
-            failed.append(f"{_LABELS[name]} dependencies were not scanned: {own}")
+            what = f"{_LABELS[name]} dependencies were" if name in _LABELS else _were(lockfiles)
+            failed.append(f"{what} not scanned: {own}")
         elif own:
-            notes.append(f"{_LABELS[name]}: {own}")
+            notes.append(f"{_LABELS.get(name, 'OSV.dev')}: {own}")
     scanned = [name for name, part in parts if part.scanned]
     return ScanResult(
         project_path=str(project),
@@ -181,6 +197,11 @@ def _scan_each(project: Path, scanners: list[str], **options: Any) -> ScanResult
         results=results,
         scanned=bool(scanned),
         note=" ".join(failed + notes),
+        partial=bool(failed) or any(part.partial for _, part in parts),
+        packages=set().union(*(part.packages for _, part in parts)),
+        alerted=set().union(*(part.alerted for _, part in parts)),
+        not_checked=[one for _, part in parts for one in part.not_checked],
+        checked_in_code=[one for _, part in parts for one in part.checked_in_code],
     )
 
 
@@ -197,7 +218,21 @@ def detect_package_manager(project: Path) -> str | None:
     return None
 
 
-def scan(
+def scan(project: Path, **options: Any) -> ScanResult:
+    """Run a full triage scan on a project, and say which parts of it no scan could read.
+
+    The options are the ones of ``_scan``.
+    """
+    result = _scan(project, **options)
+    whole = options.get("scanner") is None and options.get("audit_json") is None
+    scanners = result.package_manager.split("+")
+    if whole and result.scanned and (left := nolock.left_out(project, scanners)):
+        result.note = f"{result.note} {left}".strip()
+        result.partial = True
+    return result
+
+
+def _scan(
     project: Path,
     *,
     epss_threshold: float | None = None,
@@ -207,6 +242,7 @@ def scan(
     always_flag: list[str] | None = None,
     policy: Policy | None = None,
     scanner: str | None = None,
+    lockfiles: list[str] | None = None,
 ) -> ScanResult:
     """Run a full triage scan on a project.
 
@@ -219,18 +255,26 @@ def scan(
         audit_json: Pre-parsed audit JSON (for testing / piped input).
         scanner: Native scanner to run ("npm" or "pip") instead of the first
             one detected, for projects with more than one ecosystem.
+        lockfiles: In a run that merges ecosystems, the lockfiles no native scanner
+            reads: "osv" scans those, and nothing is left out to mention.
 
     Returns:
         ScanResult with all vulnerabilities and their triage verdicts.
     """
     # A project with npm and Python dependencies gets one run per ecosystem,
-    # each triaged against its own graph, merged into one report.
+    # each triaged against its own graph, merged into one report. The lockfiles
+    # neither scanner reads (PHP, Ruby, Go, Rust...) get theirs through OSV.dev:
+    # until 0.115 they were skipped without a word next to npm or Python.
     if scanner is None and audit_json is None:
         found = _native_scanners(project)
+        others = other_lockfiles(project, {_SCANNER_ECOSYSTEM[name] for name in found})
+        if found and (others or applications.at(project)):
+            found.append("osv")
         if len(found) > 1:
             return _scan_each(
                 project,
                 found,
+                others,
                 epss_threshold=epss_threshold,
                 skip_epss=skip_epss,
                 template_dirs=template_dirs,
@@ -240,7 +284,11 @@ def scan(
 
     # Step 1: Detect and parse
     pm = scanner or detect_package_manager(project)
-    unscanned = "" if audit_json is not None else _unscanned_note(project, pm)
+    left: list[str] = []
+    if lockfiles is None and pm in _SCANNER_ECOSYSTEM:
+        read = {_SCANNER_ECOSYSTEM[name] for name in (pm, *_native_scanners(project))}
+        left = other_lockfiles(project, read)
+    unscanned = "" if audit_json is not None else _unscanned_note(project, pm, left)
     if pm is None and audit_json is None:
         # No native scanner detected — try OSV.dev lockfile scanning
         if not skip_epss and OsvScanner.detect(project):
@@ -252,9 +300,8 @@ def scan(
                     "Drop --offline, or pipe in scanner output with --stdin."
                 )
             else:
-                note = (
-                    f"no supported manifest or lockfile in {project}. Run depquiet in a "
-                    "project directory, pass --path, or pipe in scanner output with --stdin."
+                note = nolock.why(
+                    project, lambda p: bool(detect_package_manager(p) or OsvScanner.detect(p))
                 )
             return ScanResult(
                 project_path=str(project),
@@ -267,6 +314,13 @@ def scan(
 
     vulns: list[Vulnerability] = []
     scan_note = ""
+    source = ""
+    complete = True
+    packages: set[tuple[str, str]] = set()
+    audit = _Audit()
+    apart: list[elsewhere.Elsewhere] = []
+    unnumbered = elsewhere.Unnumbered()
+    web = forkread.GitHub()
     if audit_json is not None:
         # Use provided JSON (piped input or testing)
         # Auto-detect format — check SBOMs first, then scanner outputs
@@ -276,23 +330,41 @@ def scan(
             if not vulns:
                 # SBOM has no vulnerability data — extract packages
                 # and query OSV.dev for advisories
-                packages = SbomParser.extract_packages(audit_json)
-                if not packages or skip_epss:
+                listed = SbomParser.extract_packages(audit_json)
+                if not listed or skip_epss:
                     note = (
                         "SBOM has no embedded vulnerabilities and querying its packages "
                         "requires OSV.dev; --offline is set."
-                        if skip_epss and packages
+                        if skip_epss and listed
                         else "SBOM has no embedded vulnerabilities or readable packages to scan."
                     )
                     return ScanResult(str(project), pm, 0, [], scanned=False, note=note)
+                listed, scan_note = queryable(listed)
+                if not listed:
+                    return ScanResult(str(project), pm, 0, [], scanned=False, note=scan_note)
+                packages = {package_key(name, ecosystem) for name, _, ecosystem in listed}
                 try:
-                    vulns = _osv_batch_query(packages)
+                    vulns = osv_alerts(listed)
                 except ScanError as e:
                     return ScanResult(str(project), pm, 0, [], scanned=False, note=str(e))
         elif "runs" in audit_json and (
             "$schema" in audit_json or audit_json.get("version") == "2.1.0"
         ):
             vulns = SarifParser.parse(audit_json, project)
+            skipped = code_findings(audit_json)
+            if skipped:
+                what = "1 SARIF result names" if skipped == 1 else f"{skipped} SARIF results name"
+                scan_note = (
+                    f"{what} no package: code findings (CodeQL, Semgrep and similar tools), "
+                    "which depquiet does not triage. Review them in the tool that reported them."
+                )
+                if not vulns:
+                    return ScanResult(
+                        str(project), pm or "sarif", 0, [], scanned=False, note=scan_note
+                    )
+        elif is_govulncheck(audit_json):
+            pm = "govulncheck"
+            vulns = GovulncheckParser.parse(audit_json, project)
         elif "Results" in audit_json:
             vulns = TrivyParser.parse(audit_json, project)
         elif "matches" in audit_json:
@@ -307,7 +379,9 @@ def scan(
             scan_note = adverse_note(audit_json)
         elif isinstance(audit_json.get("dependencies"), list):
             pm = "pip"
-            vulns = PipAuditParser.parse(audit_json, project)
+            added, scan_note, complete = _beyond_pypi(audit_json, offline=skip_epss)
+            vulns = PipAuditParser.parse(audit_json, project) + added
+            packages = _audited(audit_json)
         elif isinstance(audit_json.get("vulnerabilities"), dict):
             pm = "npm"
             vulns = NpmAuditParser.parse(audit_json, project)
@@ -326,7 +400,46 @@ def scan(
             )
     else:
         try:
-            vulns, pm, scan_note = _run_scanner(pm, project, offline=skip_epss)
+            own = lockfiles
+            if pm == "osv" and lockfiles is not None:
+                if skip_epss:
+                    raise ScanError("that needs OSV.dev, and --offline is set.")
+                vulns = OsvScanner.scan_checked(project, only=lockfiles)
+            else:
+                mine = _SCANNER_ECOSYSTEM.get(pm or "", "")
+                own = None if lockfiles is None else OWN_LOCKFILES.get(mine)
+                vulns, pm, scan_note, complete = _run_scanner(
+                    pm, project, offline=skip_epss, own=own, audit=audit
+                )
+                added, unasked = _unreported_malware(project, pm, vulns, own=own, offline=skip_epss)
+                vulns += added
+                if unasked:
+                    scan_note = " ".join(part for part in (scan_note, unasked) if part)
+                    complete = False
+            if pm == "pypi":
+                pm, source = "pip", "pypi"
+            files = _read_by(pm, project, own)
+            unread: list[str] = []
+            apart = elsewhere.read(project, files, unread)
+            if audit.resolved:
+                apart = [e for e in apart if e.ecosystem]
+            apart = elsewhere.name_them(apart, audit.packages, offline=skip_epss)
+            added, unnumbered, unasked = _from_elsewhere(
+                apart, vulns, audit.packages, project, web, offline=skip_epss
+            )
+            vulns += added + unnumbered.alerts
+            if unread:
+                unasked = (
+                    "The packages that come from git, a file or a fork could not be read in "
+                    f"{', '.join(unread)}, so they were not checked. {unasked}"
+                ).rstrip()
+            if unasked:
+                scan_note = " ".join(part for part in (scan_note, unasked) if part)
+                complete = False
+            packages |= audit.packages
+            packages |= {package_key(n, eco) for n, _, eco in parse_lockfiles(project, only=files)}
+            # A fork counts under its own name, which is the one that go.sum locks.
+            packages |= {package_key(e.package, e.ecosystem) for e in apart if e.fork in ("", ".")}
         except ScanError as e:
             return ScanResult(
                 project_path=str(project),
@@ -337,7 +450,46 @@ def scan(
                 note=str(e),
             )
 
-    scan_note = " ".join(part for part in (scan_note, unscanned) if part)
+    for vuln in vulns:
+        vuln.malware = vuln.malware or malware.marked(vuln.ids, title=vuln.title)
+    if audit_json is None:
+        malware.excuse(project, vulns)
+    if not skip_epss:
+        malware.question(vulns)
+
+    forks: dict[elsewhere.Elsewhere, bool] = {}
+    numbered: list[tuple[Vulnerability, elsewhere.Elsewhere]] = []
+    for vuln in vulns:
+        if not vuln.by_code and (one := _origin(vuln, apart)):
+            if one not in forks:
+                forks[one] = not skip_epss and elsewhere.is_fork(one)
+            vuln.locked_from, vuln.from_fork = one.source, forks[one]
+            numbered.append((vuln, one))
+    if not skip_epss:
+        forkread.read_alerts(numbered, project, web)
+    alerted = {
+        key for key in packages if key[1] in {package_key(v.package, key[0])[1] for v in vulns}
+    }
+    built = {v.locked_from for v in unnumbered.alerts}
+    alerted |= {package_key(e.fork, "Go") for e in apart if e.fork and e.source in built} & packages
+    not_checked, checked_in_code = unnumbered.not_checked, unnumbered.clear
+
+    # In a run that merges ecosystems, what this one leaves out is scanned by another.
+    partial = (bool(unscanned) and lockfiles is None) or not complete or bool(not_checked)
+    alone = ""
+    if (
+        audit_json is None
+        and (scanner or pm) == "osv"
+        and not (project / "composer.lock").exists()
+        and applications.at(project)
+    ):
+        partial = True
+        alone = "There is no composer.lock, so what the application depends on was not checked."
+    unread_code = " ".join(
+        f"{host} did not answer ({why}), so not all the code from git was compared with the fixes."
+        for host, why in sorted(web.silent.items())
+    )
+    scan_note = " ".join(part for part in (scan_note, alone, unread_code, unscanned) if part)
     if not vulns:
         return ScanResult(
             project_path=str(project),
@@ -345,14 +497,26 @@ def scan(
             total_dependencies=0,
             results=[],
             note=scan_note,
+            partial=partial,
+            source=source,
+            packages=packages,
+            not_checked=not_checked,
+            checked_in_code=checked_in_code,
         )
 
     # Step 2: Initialize filters
     # A native scanner reports one ecosystem; paths through another ecosystem's
     # lockfile say nothing about its packages. Multi-ecosystem inputs (SBOM,
     # Trivy, OSV) keep the merged graph.
-    graph = DependencyGraph.from_project(project, ecosystem=_SCANNER_ECOSYSTEM.get(pm or ""))
+    # So does each part of a run that merges ecosystems, where "osv" is what the native
+    # scanners leave: the crate ``time`` is not the npm package of that name.
+    ecosystem: str | frozenset[str] | None = _SCANNER_ECOSYSTEM.get(pm or "")
+    if lockfiles is not None:
+        rest = OTHER_ECOSYSTEMS | ({"npm"} if {"yarn.lock", "bun.lock"} & set(lockfiles) else set())
+        ecosystem = _SCANNER_ECOSYSTEM.get(scanner or "", rest)
+    graph = DependencyGraph.from_project(project, ecosystem=ecosystem)
     contexts = _project_contexts(project, graph)
+    maybe_python = _SCANNER_ECOSYSTEM.get(pm or "", "python") == "python"
     epss_filter = EpssFilter(threshold=epss_threshold)
     template_filter = TemplateFilter(template_dirs=template_dirs)
 
@@ -377,33 +541,62 @@ def scan(
         evaluation = _evaluate_dependency(vuln, contexts, graph)
         decision = evaluation.decision
         evidence = evaluation.evidence
+        if vuln.reported_reach_note:
+            decision, evidence = _reported_reach(vuln, decision, evidence)
+        not_called = vuln.reported_reach == "imported"
+        if vuln.application:
+            # It is what runs. No file imports Magento, and that does not make it unused.
+            decision = replace(decision, unreachable=False, test_only=False)
+            evidence.observations.insert(0, applications.why(vuln))
 
         # Skip all filters if package is in always_flag
         # Names compare the way package managers do: ``Django`` in the config
         # must protect ``django`` from the scanner, and ``PyYAML`` ``pyyaml``.
         _always = {_flag_key(name) for name in always_flag or []}
-        if _flag_key(vuln.package) in _always:
+        kept = None
+        if vuln.malware:
+            # No filter reads what runs at install time: not who imports the package, not
+            # whether it ships, not a policy written for vulnerabilities.
+            evidence.observations.insert(0, malware.WHY)
+            kept = DecisionChange(
+                source="malware",
+                previous_verdict=None,
+                verdict=Verdict.ACTION,
+                rule_id=vuln.cve,
+                reason=malware.WHY,
+            )
+        elif _flag_key(vuln.package) in _always:
+            kept = DecisionChange(
+                source="always_flag",
+                previous_verdict=None,
+                verdict=Verdict.ACTION,
+                rule_id=vuln.package,
+                reason="Package is configured to always require action.",
+            )
+        elif vuln.malware_doubt:
+            evidence.observations.insert(0, vuln.malware_doubt)
+            kept = DecisionChange(
+                source="malware",
+                previous_verdict=None,
+                verdict=Verdict.REVIEW,
+                rule_id=vuln.cve,
+                reason=vuln.malware_doubt,
+            )
+        if kept:
             _epss = epss_filter.get_score(vuln.cve_id)
             results.append(
                 TriageResult(
                     vuln=vuln,
-                    verdict=Verdict.ACTION,
+                    verdict=kept.verdict,
                     reasons=[],
                     epss_score=_epss[0] if _epss else None,
                     epss_percentile=_epss[1] if _epss else None,
                     reachable_imports=list(evidence.import_sites),
                     dependency_type=decision.dependency_type,
-                    introduced_by=decision.introduced_by,
+                    introduced_by=[p for p in decision.introduced_by if not graph.is_local(p)],
+                    own_parents=[p for p in decision.introduced_by if graph.is_local(p)],
                     evidence=evidence,
-                    decision_trace=[
-                        DecisionChange(
-                            source="always_flag",
-                            previous_verdict=None,
-                            verdict=Verdict.ACTION,
-                            rule_id=vuln.package,
-                            reason="Package is configured to always require action.",
-                        )
-                    ],
+                    decision_trace=[kept],
                 )
             )
             continue
@@ -413,9 +606,16 @@ def scan(
         # them in, never by the app's own imports.
         # A package may be declared as dev and also be required by a production
         # dependency. Every known root must be dev-only before suppressing it.
-        if evaluation.dev_only:
+        locked_dev = _locked_for_development_only(vuln) and not _stale_dev_lock(vuln, graph)
+        if (evaluation.dev_only or locked_dev) and _ships_to_users(vuln, decision, graph):
+            evidence.observations.insert(
+                0,
+                f"{vuln.package} is installed as a development dependency, as its docs say, but "
+                "it is the program your users run: the packager copies it into the app.",
+            )
+        elif evaluation.dev_only:
             reasons.append(FilterReason.DEV_DEPENDENCY)
-        elif _locked_for_development_only(vuln) and not _stale_dev_lock(vuln, graph):
+        elif locked_dev:
             reasons.append(FilterReason.DEV_DEPENDENCY)
             note = (
                 "The scanner reports every affected installed version as reached "
@@ -440,6 +640,8 @@ def scan(
             decision.unreachable
             and decision.dependency_type in ("direct", "transitive")
             and FilterReason.DEV_DEPENDENCY not in reasons
+            # A Go module nothing imports is not linked: no loading by name.
+            and vuln.reported_reach != "required"
         )
         # Imported only from tests is not proof that production never loads it:
         # an ORM loads its database driver from a dialect name (Sequelize,
@@ -476,6 +678,46 @@ def scan(
             if note not in evidence.observations:
                 evidence.observations.insert(0, note)
 
+        reading = vuln.fix_reading
+        said = reading.verdict if reading else ""
+        if vuln.locked_from:
+            how = (
+                "which has no release number to compare."
+                if vuln.by_code
+                else "and the advisory was compared with the version number it gives there."
+            )
+            if vuln.from_fork:
+                how += " That is another repository than the one its registry names."
+            if vuln.from_fork and not said:
+                how += " A fork can have the fix and keep the old number, so look for it there."
+            if reading:
+                how += f" Compared with {reading.fix}, {reading.text}."
+            evidence.observations.insert(0, f"The project takes it from {vuln.locked_from}, {how}")
+        if said == "has":
+            reasons.append(FilterReason.FIXED_IN_CODE)
+
+        if vuln.outside_range:
+            reasons.append(FilterReason.OUTSIDE_RANGE)
+            evidence.observations.insert(
+                0,
+                f"GitHub's advisory ends its range at {vuln.outside_range}, which leaves out "
+                f"{vuln.version}. Its OSV record lost that end, so OSV.dev flags every later "
+                "release too.",
+            )
+
+        # The advisory is about another product. Python only: the rows are PyPI records.
+        row = wrong_package(vuln.ids, vuln.package, vuln.version) if maybe_python else None
+        if row:
+            vuln.wrong_package = row["about"]
+            reasons.append(FilterReason.WRONG_PACKAGE)
+            evidence.observations.insert(
+                0,
+                f"{row['id']} names {vuln.package}, but the bug is in {row['about']}. The right "
+                f"package is {row['right_package']}. None of that code was found in the "
+                f"{vuln.package} releases checked."
+                + (f" {row['note']}" if row.get("note") else ""),
+            )
+
         # Filter 3: Low EPSS score
         epss_data = epss_filter.get_score(vuln.cve_id)
         if epss_data:
@@ -501,7 +743,13 @@ def scan(
         # Determine verdict
         if reasons:
             verdict = Verdict.FILTERED
-        elif declared_unused or tested_only or vuln.severity in (Severity.LOW, Severity.INFO):
+        elif (
+            declared_unused
+            or tested_only
+            or not_called
+            or (said != "lacks" and (vuln.from_fork or vuln.by_code))
+            or vuln.severity in (Severity.LOW, Severity.INFO)
+        ):
             verdict = Verdict.REVIEW
         else:
             verdict = Verdict.ACTION
@@ -554,7 +802,8 @@ def scan(
                 template_id=template_id,
                 template_reason=template_reason,
                 dependency_type=decision.dependency_type,
-                introduced_by=decision.introduced_by,
+                introduced_by=[p for p in decision.introduced_by if not graph.is_local(p)],
+                own_parents=[p for p in decision.introduced_by if graph.is_local(p)],
                 evidence=evidence,
                 decision_trace=trace,
             )
@@ -562,7 +811,20 @@ def scan(
 
     # Sort: ACTION first, then REVIEW, then FILTERED
     order = {Verdict.ACTION: 0, Verdict.REVIEW: 1, Verdict.FILTERED: 2}
-    results.sort(key=lambda r: (order[r.verdict], r.vuln.severity.value))
+    rank = {
+        Severity.CRITICAL: 0,
+        Severity.HIGH: 1,
+        Severity.MODERATE: 2,
+        Severity.LOW: 3,
+        Severity.INFO: 4,
+    }
+    results.sort(
+        key=lambda r: (
+            not r.vuln.malware,
+            order[r.verdict],
+            rank[r.vuln.severity] if r.vuln.severity_known else 2,
+        )
+    )
 
     return ScanResult(
         project_path=str(project),
@@ -570,18 +832,165 @@ def scan(
         total_dependencies=len(set(v.package for v in vulns)),
         results=results,
         note=scan_note,
+        partial=partial,
         cve_lookups_failed=cve_lookups_failed,
         epss_lookups_failed=epss_filter.failed,
+        source=source,
+        packages=packages,
+        alerted=alerted,
+        not_checked=not_checked,
+        checked_in_code=checked_in_code,
     )
 
 
-def _run_scanner(
-    pm: str | None, project: Path, *, offline: bool
-) -> tuple[list[Vulnerability], str, str]:
-    """Run the detected scanner; fall back to OSV.dev lockfile scanning.
+@dataclass
+class _Audit:
+    """What a pip-audit report looked at. pip can resolve more than a file lists."""
 
-    Returns (vulnerabilities, scanner used, note). Raises ScanError when no
-    scanner could produce a report, so the caller reports "not scanned"
+    packages: set[tuple[str, str]] = field(default_factory=set)
+    # pip resolved the requirement files, so what they give as an address is in ``packages``.
+    resolved: bool = False
+
+
+def _audited(report: dict[str, Any]) -> set[tuple[str, str]]:
+    """The packages that a pip-audit report looked at."""
+    listed = [d for d in report.get("dependencies") or [] if isinstance(d, dict)]
+    return {package_key(d["name"], "PyPI") for d in listed if isinstance(d.get("name"), str)}
+
+
+def _read_by(pm: str | None, project: Path, own: list[str] | None) -> list[str] | None:
+    """The lockfiles a scan read: one for a native scanner, ``own`` or all of them for OSV.dev."""
+    if pm in ("npm", "pnpm"):
+        return ["package-lock.json" if pm == "npm" else "pnpm-lock.yaml"]
+    if pm in ("pip", "uv"):
+        locks = [name for name in ("uv.lock", "poetry.lock") if (project / name).exists()]
+        return [*locks, "requirements.txt"][:1]
+    return own
+
+
+def _from_elsewhere(
+    apart: list[elsewhere.Elsewhere],
+    vulns: list[Vulnerability],
+    audited: set[tuple[str, str]],
+    project: Path,
+    web: forkread.GitHub,
+    *,
+    offline: bool,
+) -> tuple[list[Vulnerability], elsewhere.Unnumbered, str]:
+    """What the scan did not look at among the packages that come from git, a file or a fork:
+    their alerts, the ones without a number to compare, and a note when OSV.dev did not answer.
+
+    Every scanner compares the numbers a lockfile gives. In a requirements file it is pip that
+    finds them, and an audit that does not run pip leaves those lines out.
+    """
+    rest = [e for e in apart if package_key(e.package, e.ecosystem) not in audited]
+    listed = elsewhere.numbered(e for e in rest if e.lockfile.endswith(".txt"))
+    try:
+        if listed and offline:
+            raise ScanError("--offline is set")
+        added = [v for v in osv_alerts(listed) if not v.malware] if listed else []
+        seen = {i for v in vulns + added for i in v.ids}
+        found = elsewhere.unnumbered(
+            rest,
+            seen,
+            offline=offline,
+            read_code=lambda asked: forkread.read_code(asked, project, web),
+        )
+        return added, found, ""
+    except (ScanError, OSError) as e:
+        left = first_items(sorted({one.package for one in rest}), 5)
+        note = f"Not checked, as they do not come from a registry: {left} ({e})."
+        return [], elsewhere.Unnumbered(), note
+
+
+def _origin(vuln: Vulnerability, apart: list[elsewhere.Elsewhere]) -> elsewhere.Elsewhere | None:
+    """The locked package the alert is about, when it does not come from a registry. A commit in a
+    requirements file has no number there, and gets one from pip."""
+    versions = malware.locked_versions(vuln)
+    for one in apart:
+        if elsewhere.same(one.package) == elsewhere.same(vuln.package) and (
+            one.version in ("", *versions)
+            # pnpm audit gives the advisory's range, and not the version that is in it.
+            or _in_range(one.version, "" if versions else vuln.advisory_range)
+        ):
+            return one
+    return None
+
+
+def _in_range(version: str, advisory_range: str) -> bool:
+    return bool(advisory_range) and match_npm_range(version, advisory_range)[0] == "matched"
+
+
+def _unreported_malware(
+    project: Path,
+    pm: str,
+    vulns: list[Vulnerability],
+    *,
+    own: list[str] | None,
+    offline: bool,
+) -> tuple[list[Vulnerability], str]:
+    """The locked releases that are known malware and the scanner did not report, and a note
+    when that could not be looked up.
+
+    npm audit has GitHub's malware advisories; pip-audit has none, and no scanner reads the
+    development requirement files. What a scan through OSV.dev read was looked up already.
+    """
+    ecosystem = "python" if pm == "pypi" else _SCANNER_ECOSYSTEM.get(pm)
+    names = OWN_LOCKFILES[ecosystem] if ecosystem else own or list(chain(*OWN_LOCKFILES.values()))
+    asked = set(parse_lockfiles(project, only=own)) if pm == "osv" else set()
+    if pm == "uv":  # uv audit asks OSV.dev too
+        asked = set(malware.locked(project, ["uv.lock"]))
+    why = "--offline is set" if offline else "OSV.dev could not be reached"
+    if not offline and pm != "pypi":
+        try:
+            return malware.unreported(project, names, vulns, asked), ""
+        except ScanError as e:
+            why = str(e).rstrip(".")
+    if (ecosystem == "npm" and offline) or not malware.locked(project, names):
+        return [], ""
+    return [], f"The locked releases were not checked for known malware: {why}."
+
+
+def _beyond_pypi(
+    report: dict[str, Any], *, offline: bool, others: Iterable[elsewhere.Elsewhere] = ()
+) -> tuple[list[Vulnerability], str, bool]:
+    """The alerts of the releases pip-audit skipped because PyPI does not have them, a note, and
+    whether every one of them was looked up. ``others`` come from git or a file, so PyPI need
+    not have them, and malware of that name on PyPI is not theirs."""
+    left = not_on_pypi(report)
+    if not left:
+        return [], "", True
+    apart = {(elsewhere.same(e.package), e.version) for e in others}
+    missing = [p for p in left if (elsewhere.same(p[0]), p[1]) not in apart]
+    named = first_items([f"{name} {version}" for name, version in missing or left], 5)
+    does_not = f"PyPI does not have {named} (removed, or from another index)"
+    if offline:
+        return [], f"{does_not}: pip-audit skipped it, and --offline rules out OSV.dev.", False
+    try:
+        found = osv_alerts([(name, version, "PyPI") for name, version in left])
+    except ScanError as e:
+        return [], _sentence(f"{does_not}: pip-audit skipped it, and {e}"), False
+    found = [
+        v for v in found if not (v.malware and (elsewhere.same(v.package), v.version) in apart)
+    ]
+    looked = f"{does_not}, so pip-audit skipped it: looked up on OSV.dev."
+    return found, looked if missing else "", True
+
+
+def _run_scanner(
+    pm: str | None,
+    project: Path,
+    *,
+    offline: bool,
+    own: list[str] | None = None,
+    audit: _Audit | None = None,
+) -> tuple[list[Vulnerability], str, str, bool]:
+    """Run the detected scanner; fall back to OSV.dev lockfile scanning: of all the project's
+    lockfiles, or of the scanner's ``own`` when other parts of the run read the rest.
+    ``audit`` receives what pip-audit looked at.
+
+    Returns (vulnerabilities, scanner used, note, whether it left nothing out). Raises
+    ScanError when no scanner could produce a report, so the caller reports "not scanned"
     instead of "no vulnerabilities".
     """
     runners = {
@@ -598,7 +1007,15 @@ def _run_scanner(
             note = " ".join(n for n in extra if isinstance(n, str)) if extra else ""
             if pm == "uv":
                 note = " ".join(part for part in (note, adverse_note(report)) if part)
-            return parse(report, project), str(pm), note
+            vulns, more, complete = parse(report, project), "", True
+            if pm == "pip":
+                others = elsewhere.read(project, _read_by(pm, project, own))
+                added, more, complete = _beyond_pypi(report, offline=offline, others=others)
+                vulns += added
+                if audit is not None:
+                    audit.packages |= _audited(report)
+                    audit.resolved = bool(report.get("depquiet_resolved"))
+            return vulns, str(pm), " ".join(part for part in (note, more) if part), complete
         except ScanError as e:
             first = _sentence(f"{label}: {e}")
         # A uv project often has uv and no pip-audit: uv audit reads the same lock.
@@ -612,21 +1029,38 @@ def _run_scanner(
                 report = run_uv_audit(project)
                 note = f"{first} Audited uv.lock with uv audit instead."
                 note = " ".join(part for part in (note, adverse_note(report)) if part)
-                return UvAuditParser.parse(report, project), "uv", note
+                return UvAuditParser.parse(report, project), "uv", note, True
             except ScanError as e:
                 first = _sentence(f"{first} uv audit: {e}")
-        if offline or not OsvScanner.detect(project):
+        if own is None:
+            readable = OsvScanner.detect(project)
+        else:
+            readable = any((project / name).exists() for name in own)
+        if offline or not readable:
             hint = " OSV.dev fallback is disabled by --offline." if offline else ""
             raise ScanError(
                 f"{first}{hint} You can also pipe a scanner's JSON in with --stdin."
             ) from None
         try:
-            vulns = OsvScanner.scan_checked(project)
+            vulns = OsvScanner.scan_checked(project, own, application=own is None)
         except ScanError as e:
-            raise ScanError(f"{first} OSV.dev fallback failed too: {e}") from None
-        return vulns, "osv", f"{first} Scanned lockfiles with OSV.dev instead."
+            first = _sentence(f"{first} OSV.dev fallback failed too: {e}")
+            if pm not in ("pip", "uv"):
+                raise ScanError(first) from None
+        else:
+            return vulns, "osv", f"{first} Scanned lockfiles with OSV.dev instead.", True
+        # pip-audit reads PyPI by default; PyPI is often reachable where OSV.dev
+        # is not (a proxy that allows package registries only).
+        try:
+            report = run_pypi_advisories(project)
+        except ScanError as e:
+            raise ScanError(f"{first} PyPI lookup failed too: {e}") from None
+        extra = " ".join(n for n in report.get("depquiet_notes", []) if isinstance(n, str))
+        note = f"{first} Looked up the locked versions in PyPI's advisory data instead."
+        note = " ".join(part for part in (note, extra) if part)
+        return PipAuditParser.parse(report, project), "pypi", note, not report.get("missing")
     if pm == "osv":
-        return OsvScanner.scan_checked(project), "osv", ""
+        return OsvScanner.scan_checked(project), "osv", "", True
     raise ScanError(f"no scanner available for {pm or 'this project'}.")
 
 
@@ -634,6 +1068,26 @@ def _sentence(text: str) -> str:
     """``text`` ending with a period, so the next sentence does not run into it."""
     text = text.rstrip()
     return text if text.endswith((".", "!", "?")) else text + "."
+
+
+# Runtimes an app ships although their own docs install them with --save-dev.
+_SHIPPED_RUNTIMES = frozenset({"electron", "electron-nightly", "nw"})
+
+
+def _ships_to_users(
+    vuln: Vulnerability, decision: ReachabilityDecision, graph: DependencyGraph
+) -> bool:
+    """The project's own Electron or NW.js: development-only in name.
+
+    Electron's guide installs it in ``devDependencies`` because electron-builder and
+    Forge copy the runtime into the product themselves. A library that needs it only
+    for its tests, or a copy some tool brings in, stays development-only.
+    """
+    return (
+        vuln.package in _SHIPPED_RUNTIMES
+        and vuln.package in graph.direct
+        and not decision.test_only
+    )
 
 
 def _locked_for_development_only(vuln: Vulnerability) -> bool:
@@ -670,12 +1124,25 @@ def _stale_dev_lock(vuln: Vulnerability, graph: DependencyGraph) -> bool:
 
 
 def _import_sites(
-    reachability: ReachabilityFilter, vuln: Vulnerability, decision: ReachabilityDecision
+    reachability: ReachabilityFilter,
+    vuln: Vulnerability,
+    decision: ReachabilityDecision,
+    graph: DependencyGraph,
 ) -> list[str]:
     """Where the vulnerable package enters the app: its own imports, or for a
-    transitive package, the imports of the direct dependencies that pull it in."""
+    transitive package, the imports of the direct dependencies that pull it in.
+
+    The project's own workspace packages are skipped: on langflow (``2a5a436``)
+    each of the 66 actionable alerts listed 2,055 to 2,268 files, mostly files
+    importing langflow's own ``lfx`` and ``langflow-base``. That says where
+    langflow imports itself, not where pillow comes in. Each member's own
+    imports are evaluated in its own workspace context, and verdicts do not
+    change: a member that pulls the package in still keeps the alert.
+    """
     sites = reachability.named_imports_for(vuln.package)
     for ancestor in decision.imported_ancestors:
+        if graph.is_local(ancestor):
+            continue
         found = reachability.named_imports_for(ancestor)
         sites += [s for s in found if s not in sites]
     return sites
@@ -699,7 +1166,7 @@ def _collect_evidence(
     decision: ReachabilityDecision,
 ) -> DependencyEvidence:
     """Capture observed usage without asserting vulnerable code execution."""
-    sites = _import_sites(reachability, vuln, decision)
+    sites = _import_sites(reachability, vuln, decision, graph)
     used = bool(sites or decision.imported_ancestors) or reachability.is_used(vuln.package, graph)
     coverage_complete = reachability.analysis_coverage_complete and graph.coverage_complete
     usage = (
@@ -710,9 +1177,13 @@ def _collect_evidence(
         else "unknown"
     )
     observations: list[str] = []
-    if decision.imported_ancestors:
+    third_party = [a for a in decision.imported_ancestors if not graph.is_local(a)]
+    local = [a for a in decision.imported_ancestors if graph.is_local(a)]
+    if third_party:
+        observations.append("Project references dependency roots: " + ", ".join(third_party) + ".")
+    if local:
         observations.append(
-            "Project references dependency roots: " + ", ".join(decision.imported_ancestors) + "."
+            "Pulled in through the project's own packages: " + ", ".join(local) + "."
         )
     if graph.is_executed(vuln.package):
         observations.append("Project commands reference this dependency's executable.")
@@ -791,6 +1262,29 @@ def _project_contexts(project: Path, graph: DependencyGraph) -> list[_ProjectCon
 def _flag_key(name: str) -> str:
     """Case- and separator-insensitive package name (PEP 503; npm names are lowercase)."""
     return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _reported_reach(
+    vuln: Vulnerability, decision: ReachabilityDecision, evidence: DependencyEvidence
+) -> tuple[ReachabilityDecision, DependencyEvidence]:
+    """A reachability scanner's result in place of depquiet's import analysis.
+
+    govulncheck follows imports and calls through the whole build, which
+    depquiet's own Go import scan does not. Where it did not check (a package
+    or module level scan), depquiet's analysis stands and only the note is added.
+    """
+    observations = [vuln.reported_reach_note, *evidence.observations]
+    reach = vuln.reported_reach
+    if not reach:
+        return decision, replace(evidence, observations=observations)
+    decision = replace(decision, unreachable=reach == "required", test_only=False)
+    evidence = replace(
+        evidence,
+        analysis="govulncheck",
+        usage="not_observed" if reach == "required" else "observed",
+        observations=observations,
+    )
+    return decision, evidence
 
 
 def _evaluate_dependency(

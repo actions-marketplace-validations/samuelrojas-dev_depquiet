@@ -22,7 +22,7 @@ from depquiet.models import ScanResult, Severity, TriageResult, Verdict, Vulnera
     [
         ("requests==2.31.0", "2.33.0", "requests==2.33.0"),
         ("idna>=3.4,<3.7", "3.15", "idna>=3.4,<4"),
-        ("tornado>=6.5.0,<=6.5.10", "6.6", "tornado>=6.5.0,<7"),
+        ("tornado>=6.5.0,<=6.5.10", "6.6", "tornado>=6.5.0,<=6.6"),
         ("pkg~=1.2", "2.0", "pkg>=2.0,<3"),
         ("pkg!=1.5,>=1.0", "1.5", "pkg>=1.0"),
         (
@@ -223,7 +223,7 @@ def test_cli_writes_the_diff_to_the_file(tmp_path, monkeypatch, capsys) -> None:
     from depquiet import cli
 
     plan = fp.FixPlan("verified", diff="--- a/pyproject.toml\n+++ b/pyproject.toml\n")
-    monkeypatch.setattr(cli, "check_fixes", lambda result, path: ({}, ""))
+    monkeypatch.setattr(cli, "check_fixes", lambda result, path, **k: ({}, ""))
     monkeypatch.setattr(cli, "build_fix_plan", lambda *a, **k: plan)
     out = tmp_path / "plan.diff"
     _cli(tmp_path, monkeypatch, "--fix-plan", str(out))

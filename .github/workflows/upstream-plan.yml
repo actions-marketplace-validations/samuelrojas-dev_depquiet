@@ -1,0 +1,95 @@
+# Prepares a lock refresh for another project: depquiet's verified plan, applied
+# to a checkout, with fix evidence, printed to the job log (plan, evidence and
+# the patch), so the change can be reviewed and offered upstream by hand.
+#
+# Manual only: it locks and installs that project's dependencies, which can run
+# their build hooks. Read-only token, no secrets; nothing is pushed anywhere.
+name: upstream plan
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "owner/name of the project"
+        required: true
+      ref:
+        description: "branch, tag or commit"
+        required: true
+        default: "main"
+      packages:
+        description: "optional: space-separated packages to upgrade with uv lock --upgrade-package, instead of depquiet's plan"
+        required: false
+        default: ""
+      uv-version:
+        description: "uv version to lock with; match the project's, or a newer uv may rewrite its whole lock"
+        required: true
+        default: "0.13.8"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: depquiet
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          path: project
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install depquiet from this commit
+        env:
+          UV_VERSION: ${{ inputs.uv-version }}
+        run: |
+          case "$UV_VERSION" in *[!0-9.]*|"") echo "bad uv version: $UV_VERSION"; exit 2;; esac
+          python -m pip install ./depquiet pip-audit==2.10.1 "uv==$UV_VERSION"
+      - name: Plan, apply, and print
+        env:
+          DEPQUIET_GITHUB_TOKEN: ${{ github.token }}
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          cd project
+          echo "commit: $(git rev-parse HEAD)"
+          set +e
+          if [ -n "$PACKAGES" ]; then
+            # Only these packages, the way a maintainer would: uv lock --upgrade-package.
+            args=()
+            for name in $PACKAGES; do
+              case "$name" in *[!A-Za-z0-9._-]*) echo "bad package name: $name"; exit 2;; esac
+              args+=(--upgrade-package "$name")
+            done
+            uv lock "${args[@]}" > ../out.txt 2>&1
+            code=$?
+            # What the scan says after, for the PR description.
+            depquiet --path . --offline >> ../out.txt 2>&1
+          else
+            # --fix-plan --apply is --fix; the report needs the long form. Exit code 1
+            # means alerts remain (expected); anything else fails after printing.
+            depquiet --path . --fix-plan --apply --fix-plan-report ../plan.md --fix-evidence > ../out.txt 2>&1
+            code=$?
+          fi
+          set -e
+          echo "depquiet exit code: $code"
+          git diff --stat
+          git diff > ../change.patch
+          echo "===== VERSION CHANGES ====="
+          # Locked versions before and after, so a format-only rewrite shows as none.
+          python ../depquiet/benchmarks/upstream/lock_changes.py . || true
+          echo "===== OUTPUT ====="
+          cat ../out.txt
+          echo "===== PLAN REPORT ====="
+          cat ../plan.md 2>/dev/null || echo "(no plan report)"
+          echo "===== PATCH (base64 of git diff) ====="
+          gzip -9 -c ../change.patch | base64 -w 0
+          echo
+          echo "===== END ====="
+          [ "$code" -le 1 ]

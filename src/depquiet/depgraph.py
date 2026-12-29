@@ -60,6 +60,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from depquiet import bunlock
+
 Directness = Literal["direct", "transitive", "unknown"]
 
 _SKIP_DIRS = {"node_modules", ".git", "vendor", "target", ".venv", "venv", "dist", "build"}
@@ -115,6 +117,10 @@ class DependencyGraph:
     # uv.lock's record of each project/workspace member: name -> (production
     # dependency names, development dependency names).
     lock_members: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    # The project's own packages: the project and its workspace members, by
+    # both name keys. Importing one is the project importing itself, not a
+    # third-party package entering it (langflow-base imports lfx everywhere).
+    local_packages: set[str] = field(default_factory=set)
     _ecosystems: dict[str, set[str]] = field(default_factory=dict, repr=False)
 
     # -- construction -----------------------------------------------------
@@ -148,6 +154,7 @@ class DependencyGraph:
         self.coverage_observations.extend(other.coverage_observations)
         self.dynamic_projects |= other.dynamic_projects
         self.lock_members.update(other.lock_members)
+        self.local_packages |= other.local_packages
         # A name shared by two ecosystems (``glob`` on npm and crates.io) is one
         # node here. Its edges, roots and production declarations are the union
         # of both packages, so every filter that needs an absence (dev-only,
@@ -156,6 +163,10 @@ class DependencyGraph:
             self._ecosystems.setdefault(name, set()).update(ecosystems)
 
     # -- queries ----------------------------------------------------------
+
+    def is_local(self, package: str) -> bool:
+        """Whether ``package`` is the project itself or one of its workspace members."""
+        return bool(_keys(package) & self.local_packages)
 
     def directness(self, package: str) -> Directness:
         """Classify a package as direct, transitive or unknown."""
@@ -238,10 +249,12 @@ class DependencyGraph:
     # -- loading ----------------------------------------------------------
 
     @classmethod
-    def from_project(cls, project: Path, *, ecosystem: str | None = None) -> DependencyGraph:
+    def from_project(
+        cls, project: Path, *, ecosystem: str | frozenset[str] | None = None
+    ) -> DependencyGraph:
         """Build the graph from every supported manifest/lockfile in ``project``.
 
-        ``ecosystem`` ("npm", "python", ...) keeps only that ecosystem's
+        ``ecosystem`` ("npm", "python", ..., or a set) keeps only that ecosystem's
         manifests and lockfiles, for a report known to come from one package
         manager: an npm advisory for ``glob`` is not about the crate of the
         same name, and a Cargo.lock path to that crate is not a path to it.
@@ -306,8 +319,15 @@ def _incomplete(graph: DependencyGraph, note: str) -> None:
         graph.coverage_observations.append(note)
 
 
-def _in_ecosystem(filename: str, ecosystem: str | None) -> bool:
-    return ecosystem is None or _source_ecosystem(filename) in ("", ecosystem)
+# What ``_source_ecosystem`` can answer, but for the two that have native scanners.
+OTHER_ECOSYSTEMS = frozenset({"rust", "ruby", "php", "dotnet", "dart", "go", "maven"})
+
+
+def _in_ecosystem(filename: str, ecosystem: str | frozenset[str] | None) -> bool:
+    source = _source_ecosystem(filename)
+    if ecosystem is None or not source:
+        return True
+    return source == ecosystem if isinstance(ecosystem, str) else source in ecosystem
 
 
 def _load_scope(
@@ -317,7 +337,7 @@ def _load_scope(
     recursive: bool,
     skip: set[Path] | None = None,
     locks_edges_only: bool = False,
-    ecosystem: str | None = None,
+    ecosystem: str | frozenset[str] | None = None,
 ) -> DependencyGraph:
     graph = DependencyGraph(scope_path=scope.relative_to(project).as_posix())
     for path in _iter_files(
@@ -392,6 +412,7 @@ _WORKSPACE_LOCKS = {
     "npm-shrinkwrap.json",
     "yarn.lock",
     "pnpm-lock.yaml",
+    "bun.lock",
     "uv.lock",
 }
 
@@ -403,6 +424,7 @@ def _source_ecosystem(filename: str) -> str:
         "npm-shrinkwrap.json",
         "yarn.lock",
         "pnpm-lock.yaml",
+        "bun.lock",
     }:
         return "npm"
     if filename in {
@@ -429,7 +451,7 @@ def _workspace_graph(
     project: Path,
     members: dict[str, set[str]],
     observations: list[str],
-    ecosystem: str | None = None,
+    ecosystem: str | frozenset[str] | None = None,
 ) -> DependencyGraph:
     aggregate = DependencyGraph()
     shared = DependencyGraph()
@@ -453,6 +475,7 @@ def _workspace_graph(
     for path in sorted(selected):
         _merge_source(shared, path, project, edges_only=True)
     scopes: dict[str, DependencyGraph] = {}
+    names: set[str] = set()  # every member's package name
     for member in sorted(members):
         scope = project / member
         local = _load_scope(
@@ -478,6 +501,7 @@ def _workspace_graph(
                 )
                 if isinstance(name, str) and name:
                     key = _norm(name) if filename == "package.json" else _pep503(name)
+                    names |= _keys(name)
                     if filename != "package.json" and key in shared.lock_members:
                         # uv.lock records what this member depends on, including
                         # dependencies its pyproject.toml leaves to the build
@@ -501,6 +525,7 @@ def _workspace_graph(
         scopes[member] = local
     for local in scopes.values():
         local.merge(shared)
+        local.local_packages |= names
         closure = set(local.direct)
         pending = deque(closure)
         while pending:
@@ -520,6 +545,7 @@ def _workspace_graph(
             if packages & closure
         }
         aggregate.merge(local)
+    aggregate.local_packages |= names
     aggregate.workspace_graphs = scopes
     return aggregate
 
@@ -763,6 +789,30 @@ def _load_pnpm_lock(path: Path) -> DependencyGraph:
     return g
 
 
+def _load_bun_lock(path: Path) -> DependencyGraph:
+    """bun.lock: the direct dependencies of the root, and the edges of packages and workspaces."""
+    lock = bunlock.read(path)
+    g = DependencyGraph(has_manifest="" in lock.workspaces)
+    for place, asked in lock.workspaces.items():
+        for section in _NPM_DEP_KEYS:
+            for name in asked.get(section) or {}:
+                if not place:
+                    g.add_direct(name, dev=section == "devDependencies")
+                elif section != "devDependencies" and asked.get("name"):
+                    g.add_edge(str(asked["name"]), name)
+    for entry in lock.entries:
+        commands = entry.about.get("bin")
+        if isinstance(commands, str):
+            commands = {entry.name.rsplit("/", 1)[-1]: commands}
+        for command in commands or {}:
+            g.bins.setdefault(command.lower(), set()).add(_norm(entry.name))
+        for name in entry.needs:
+            g.add_edge(entry.name, name)
+        if entry.installed_as != entry.name:
+            g.add_edge(entry.installed_as, entry.name)  # an alias leads to the real package
+    return g
+
+
 # ---------------------------------------------------------------------------
 # Python
 # ---------------------------------------------------------------------------
@@ -842,6 +892,24 @@ def _is_group_include(spec: object, groups: dict[str, object]) -> bool:
     )
 
 
+def _uv_default_groups(data: dict[str, Any], groups: dict[str, object]) -> set[str]:
+    """Groups uv installs even in a production sync, so they are production.
+
+    ``uv sync`` installs ``tool.uv.default-groups``, and the usual production
+    command, ``uv sync --no-dev``, leaves out only the group named ``dev``:
+    with ``default-groups = "all"`` or ``["docs"]`` a docs group ships.
+    """
+    uv = ((data.get("tool") or {}).get("uv")) or {}
+    declared = uv.get("default-groups") if isinstance(uv, dict) else None
+    if declared == "all":
+        names = set(groups)
+    elif isinstance(declared, list):
+        names = {g for g in declared if isinstance(g, str)}
+    else:
+        return set()
+    return names - {"dev"}
+
+
 def _load_pyproject(path: Path) -> DependencyGraph | None:
     """PEP 621, PEP 735 dependency groups and Poetry.
 
@@ -884,8 +952,9 @@ def _load_pyproject(path: Path) -> DependencyGraph | None:
         if static is not None:
             entries += [(_req_name(s), False) for s in static]
             unlisted = False
+    shipped = _uv_default_groups(data, groups)
     for group_name, group in (data.get("dependency-groups") or {}).items():
-        dev = _is_dev_group(group_name)
+        dev = _is_dev_group(group_name) and group_name not in shipped
         entries += [(_req_name(s), dev) for s in group if isinstance(s, str)]
     poetry = (data.get("tool") or {}).get("poetry") or {}
     entries += [(n, False) for n in poetry.get("dependencies") or {}]
@@ -1062,6 +1131,7 @@ def _load_uv_lock(path: Path) -> DependencyGraph:
         for pkg in packages
         if "virtual" in (pkg.get("source") or {}) or "editable" in (pkg.get("source") or {})
     }
+    g.local_packages |= {k for name in own for k in _keys(name)}
     for pkg in packages:
         name = pkg.get("name", "")
         source = pkg.get("source") or {}
@@ -1255,6 +1325,7 @@ _LOADERS: dict[str, Any] = {
     "npm-shrinkwrap.json": _load_package_lock,
     "yarn.lock": _load_yarn_lock,
     "pnpm-lock.yaml": _load_pnpm_lock,
+    "bun.lock": _load_bun_lock,
     "pyproject.toml": _load_pyproject,
     "Pipfile": _load_pipfile,
     "requirements.in": _load_requirements_in,

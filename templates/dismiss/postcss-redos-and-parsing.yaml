@@ -1,0 +1,9 @@
+id: postcss-redos-and-parsing
+reason: "No import of postcss, or of a direct dependency that brings it in, was found in the project source. That is all depquiet checked: it does not verify how postcss is used. Read the advisory before relying on this."
+author: "@depquiet"
+cves:
+  - CVE-2023-44270
+  - CVE-2021-23382
+  - CVE-2021-23368
+package: postcss
+not-imported: ["postcss"]

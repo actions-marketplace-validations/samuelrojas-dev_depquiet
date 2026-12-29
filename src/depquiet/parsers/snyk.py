@@ -35,6 +35,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from depquiet import malware
 from depquiet.models import Severity, Vulnerability
 
 # Map Snyk packageManager to depquiet ecosystem
@@ -83,8 +84,10 @@ class SnykParser:
 
             # Extract CVE from identifiers, fall back to Snyk ID
             identifiers = entry.get("identifiers", {})
-            cves = identifiers.get("CVE", [])
+            cves = [c for c in identifiers.get("CVE", []) or [] if isinstance(c, str)]
             cve = cves[0] if cves else entry.get("id", "")
+            # Every other id stays findable: EPSS, KEV, ignores and explain use aliases.
+            aliases = [a for a in [*cves[1:], entry.get("id", "")] if a and a != cve]
             if not cve:
                 continue
 
@@ -99,7 +102,8 @@ class SnykParser:
             seen.add(key)
 
             # Severity
-            severity = Severity.from_str(entry.get("severity", "moderate"))
+            measured = Severity.parse(entry.get("severity"))
+            severity = measured or Severity.MODERATE
 
             # Title — truncate to 120 chars
             title = entry.get("title", "")
@@ -125,11 +129,14 @@ class SnykParser:
                     package=pkg,
                     version=entry.get("version", ""),
                     severity=severity,
+                    severity_known=measured is not None,
                     title=title,
                     url=url,
                     fix_version=fix_version,
                     is_direct=is_direct,
                     depth=depth,
+                    aliases=aliases,
+                    malware=malware.marked([cve], (entry.get("identifiers") or {}).get("CWE")),
                 )
             )
 

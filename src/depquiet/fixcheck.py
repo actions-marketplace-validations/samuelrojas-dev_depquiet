@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,8 @@ class FixCheck:
     also_upgrade: list[str] = field(default_factory=list)
     # ``name vOLD -> vNEW`` for every package that changes when it resolves.
     updates: list[str] = field(default_factory=list)
+    # The lowest Python the fix supports ("3.11"), when that is what blocks it.
+    python_floor: str = ""
 
     @property
     def command(self) -> str:
@@ -65,27 +68,33 @@ class FixCheck:
             "next_step": self.next_step,
             "also_upgrade": self.also_upgrade,
             "updates": self.updates,
+            "python_floor": self.python_floor or None,
         }
 
 
-def fix_targets(result: ScanResult) -> dict[str, str]:
+def fix_targets(result: ScanResult, *, include_filtered: bool = False) -> dict[str, str]:
     """Package -> the highest fixed version among its alerts still shown.
 
-    That one upgrade clears every shown alert of the package.
+    That one upgrade clears every shown alert of the package. With
+    ``include_filtered``, filtered alerts (development-only, test-only, ...)
+    count too: depquiet says they need no action, but a scanner such as
+    Dependabot keeps them open until the package moves.
     """
     targets: dict[str, str] = {}
-    for package, version in _alert_targets(result):
+    for package, version in _alert_targets(result, include_filtered=include_filtered):
         if package not in targets or version_key(version) > version_key(targets[package]):
             targets[package] = version
     return targets
 
 
-def _alert_targets(result: ScanResult) -> list[tuple[str, str]]:
+def _alert_targets(result: ScanResult, *, include_filtered: bool = False) -> list[tuple[str, str]]:
     """(package, fix version) of every shown alert that has a Python fix."""
     pairs: list[tuple[str, str]] = []
     for finding in result.results:
         manager = finding.vuln.package_manager or result.package_manager
-        if finding.verdict == Verdict.FILTERED or not finding.vuln.fix_version:
+        if finding.verdict == Verdict.FILTERED and not include_filtered:
+            continue
+        if not finding.vuln.fix_version:
             continue
         if manager not in _PYTHON_MANAGERS or finding.vuln.fix_package:
             continue
@@ -93,8 +102,46 @@ def _alert_targets(result: ScanResult) -> list[tuple[str, str]]:
     return pairs
 
 
+_BUILD = re.compile(r"Failed to build `([^`]+)`")
+
+
+def _build_failure(stderr: str) -> str:
+    """Which package uv could not build, and the build's last error line ("" if none).
+
+    uv's own hint ("Build failures usually indicate a problem with the package or
+    the build environment") names neither. When the package is the project itself
+    or a local path dependency (``name @ file://...``), uv had to build it from
+    source to read its metadata: with a dynamic version, a checkout without the
+    source tree cannot even be locked. Seen on faraday, infinigen and wagtail
+    (2026-11-20) with only pyproject.toml and uv.lock present.
+    """
+    match = _BUILD.search(stderr)
+    if not match:
+        return ""
+    target = re.sub(r"[\s│]+", " ", match.group(1)).strip()
+    name = target.split(" @ ")[0].strip()
+    last = ""
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("hint:"):
+            break
+        if stripped and not stripped.startswith(("[stdout]", "[stderr]")):
+            last = stripped
+    cause = f" Its last error: {clip(last, 200)}" if last else ""
+    if "file://" in target:
+        return (
+            f"uv could not build {name} (the project itself or a local path dependency), "
+            "which it needs to read its metadata: check that `uv lock` works in a full "
+            f"checkout of the project.{cause}"
+        )
+    return f"uv could not build {name} from source.{cause}"
+
+
 def _explain(stderr: str) -> str:
     """uv's ``hint:`` lines first (the actionable part), then its ``cause:`` lines."""
+    built = _build_failure(stderr)
+    if built:
+        return built
     hints: list[str] = []
     causes: list[str] = []
     current: list[str] | None = None
@@ -122,7 +169,8 @@ _NAME = r"[A-Za-z0-9][A-Za-z0-9_.\-]*"
 _EXTRA = r"(?:\[[^\]]*\])?"
 _MARKER = r"(?:\{[^}]*\})?"
 _SPEC = r"(?:==|>=|<=|!=|~=|<|>)[^\s,]*(?:,(?:==|>=|<=|!=|~=|<|>)[^\s,]*)*"
-_UPDATE = re.compile(rf"Update ({_NAME}) (v\S+ -> v\S+)", re.I)
+# A lock forked by Python version lists every locked version: ``v8.4.2, v9.2.0 -> v9.2.0``.
+_UPDATE = re.compile(rf"Update ({_NAME}) (v[^\s,]+(?:, v[^\s,]+)* -> v\S+)", re.I)
 
 
 def _pep503(name: str) -> str:
@@ -164,6 +212,50 @@ def _dependency_blockers(text: str, package: str, project_names: set[str]) -> li
     return names
 
 
+def _lowest_python(spec: str) -> str:
+    """``>=3.10`` → ``3.10``; ``>3.9.0`` → ``3.9.1``; an upper bound → "".
+
+    uv writes ``>3.9.0`` for a package that excludes 3.9.0 itself
+    (cryptography: ``>=3.9,!=3.9.0``): the lowest Python it takes is 3.9.1.
+    """
+    match = re.fullmatch(r"(>=|>)\s*(\d+(?:\.\d+)*)", spec.strip())
+    if not match:
+        return ""
+    op, version = match.groups()
+    if op == ">=":
+        return version
+    parts = version.split(".")
+    parts[-1] = str(int(parts[-1]) + 1)
+    return ".".join(parts)
+
+
+_HINT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+?) only supports ([<>=!~][^\s),]*)")
+
+
+def _same_version(a: str, b: str) -> bool:
+    """``4.0`` and ``4.0.0`` are the same release: uv's hint trims trailing zeros."""
+    return re.sub(r"(\.0+)+$", "", a) == re.sub(r"(\.0+)+$", "", b)
+
+
+def _python_hint(text: str, package: str, version: str) -> tuple[str | None, str] | None:
+    """The Python range uv's hint says the fix needs: (None, spec) when it names the
+    fix itself, (``name==version``, spec) when it names the package that limits it.
+
+    uv writes ``soupsieve==4.0 only supports >=3.11.5`` for soupsieve 4.0.0, and for
+    a transitive fix it can name a parent instead (``matplotlib==3.11.0 only
+    supports >=3.11`` when only Python 3.11 matplotlibs take pillow 13): either
+    way, that is the floor the fix needs.
+    """
+    hints = _HINT.findall(text)
+    for name, ver, spec in hints:
+        if _pep503(name) == _pep503(package) and _same_version(ver, version):
+            return None, spec
+    for name, ver, spec in hints:
+        if _lowest_python(spec):
+            return f"{name} {ver}", spec
+    return None
+
+
 def _classify(check: FixCheck, text: str) -> None:
     """Fill ``reason`` and ``next_step`` from the resolver's full message."""
     package, version = check.package, check.version
@@ -175,17 +267,18 @@ def _classify(check: FixCheck, text: str) -> None:
             "the exclude-newer-package entry)."
         )
         return
-    floor = re.search(
-        rf"{re.escape(package)}=={re.escape(version)} only supports ([<>=!~][^\s),]*)",
-        text,
-        re.I,
-    )
+    floor = _python_hint(text, package, version)
     if floor:
+        subject, spec = floor
         check.reason = "python"
+        check.python_floor = _lowest_python(spec)
+        needs = f"{package} {version}" if subject is None else f"{subject}, which it needs,"
         check.next_step = (
-            f"{package} {version} only supports Python {floor.group(1)}: raise "
+            f"{needs} only supports Python {spec}: raise "
             "requires-python, or limit the upgrade to those Python versions with a marker."
         )
+        if check.python_floor:
+            check.next_step += " --fix-plan checks whether raising it lets the fix install."
         return
     pin = _own_pin(text, package, version)
     if pin:
@@ -200,7 +293,21 @@ def _classify(check: FixCheck, text: str) -> None:
 def _run_lock(
     project: Path, executable: str, specs: list[str], timeout: int
 ) -> tuple[int, str, str] | str:
-    cmd = [executable, "lock", "--dry-run"]
+    """``uv lock --dry-run`` with the upgrades: writes nothing."""
+    return _lock(project, executable, specs, timeout, dry_run=True)
+
+
+def _write_lock(
+    project: Path, executable: str, specs: list[str], timeout: int
+) -> tuple[int, str, str] | str:
+    """``uv lock`` with the upgrades, written: only ever on a temporary copy."""
+    return _lock(project, executable, specs, timeout, dry_run=False)
+
+
+def _lock(
+    project: Path, executable: str, specs: list[str], timeout: int, *, dry_run: bool
+) -> tuple[int, str, str] | str:
+    cmd = [executable, "lock", *(["--dry-run"] if dry_run else [])]
     for spec in specs:
         cmd += ["--upgrade-package", spec]
     try:
@@ -297,17 +404,19 @@ def check_fix(
     return check
 
 
-def check_fixes(result: ScanResult, project: Path) -> tuple[dict[str, FixCheck], str]:
+def check_fixes(
+    result: ScanResult, project: Path, *, include_filtered: bool = False
+) -> tuple[dict[str, FixCheck], str]:
     """Check every shown alert's fix; returns (checks by package, note)."""
-    targets = fix_targets(result)
+    targets = fix_targets(result, include_filtered=include_filtered)
     if not targets:
         return {}, ""
     # The project's lockfile first: on a project without one, installing uv
     # would not help, so "needs uv on PATH" would send the user the wrong way.
     if not (project / "uv.lock").exists():
         return {}, (
-            "--check-fixes works on projects with a uv.lock (on a Poetry project, "
-            "--fix-plan verifies the fixes). On npm, --fix installs the fixes."
+            "--check-fixes works on projects with a uv.lock. On a Poetry or npm project, "
+            "--fix-plan verifies the fixes with that resolver."
         )
     if shutil.which("uv") is None:
         return {}, "--check-fixes needs uv on PATH."
@@ -320,18 +429,50 @@ def check_fixes(result: ScanResult, project: Path) -> tuple[dict[str, FixCheck],
     # its own answer when the highest is blocked: a backport (0.3.81 next to
     # 1.2.22) may install where the newest line does not.
     answers = {(pkg, check.version): check for pkg, check in checks.items()}
-    for pair in sorted(set(_alert_targets(result))):
+    for pair in sorted(set(_alert_targets(result, include_filtered=include_filtered))):
         package, version = pair
         if pair not in answers:
             if checks[package].status == "resolves":
                 answers[pair] = checks[package]
             else:
                 answers[pair] = check_fix(project, package, version, project_names=names)
+    note = ""
+    if not any(c.status == "resolves" for c in answers.values()):
+        note = _baseline(project, answers.values())
     for finding in result.results:
         pair = (finding.vuln.package, finding.vuln.fix_version)
-        if pair in answers and finding.verdict != Verdict.FILTERED:
+        if pair in answers and (include_filtered or finding.verdict != Verdict.FILTERED):
             finding.fix_check = answers[pair]
-    return checks, ""
+    return checks, note
+
+
+def _baseline(project: Path, checks: Iterable[FixCheck], timeout: int = 300) -> str:
+    """When no fix resolves: does the project lock at all without upgrades?
+
+    python-telegram-bot (2026-11-20) did not: uv reported the project's own
+    ``all`` extra as unsatisfiable on its declared Pythons, so every fix came
+    back "blocked" for a reason no upgrade could change. One extra
+    ``uv lock --dry-run``, only when nothing resolved, tells the two apart.
+    """
+    executable = shutil.which("uv")
+    if executable is None:
+        return ""
+    answer = _run_lock(project, executable, [], timeout)
+    if isinstance(answer, str):
+        return ""
+    code, stdout, stderr = answer
+    if code == 0:
+        return ""
+    why = _explain(stderr or stdout)
+    for check in checks:
+        check.status = "error"
+        check.reason = ""
+        check.next_step = ""
+        check.detail = f"the project does not lock as it is, even without upgrades: {why}"
+    return (
+        "uv cannot lock this project as it is, even without upgrades, so no fix could be "
+        f"judged. Run `uv lock` in the project and fix that first. uv says: {clip(why, 300)}"
+    )
 
 
 def _project_names(project: Path) -> set[str]:

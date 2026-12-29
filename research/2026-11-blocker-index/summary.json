@@ -1,0 +1,93 @@
+{
+  "repos": 120,
+  "scanned": 115,
+  "with_action": 94,
+  "with_plan": 91,
+  "errors": 5,
+  "action_advisories": 8007,
+  "fixed_advisories": 4623,
+  "held_advisories": 223,
+  "blockers": 13,
+  "python_floor_repos": 33,
+  "python_floor_advisories": 1170,
+  "top": [
+    [
+      "tensordict",
+      2,
+      1,
+      32
+    ],
+    [
+      "vllm",
+      2,
+      1,
+      4
+    ],
+    [
+      "pandasai",
+      1,
+      1,
+      53
+    ],
+    [
+      "ansible-runner",
+      1,
+      13,
+      51
+    ],
+    [
+      "google-cloud-bigtable",
+      1,
+      1,
+      42
+    ],
+    [
+      "camel-ai",
+      1,
+      3,
+      10
+    ],
+    [
+      "semgrep",
+      1,
+      3,
+      8
+    ],
+    [
+      "social-auth-app-django",
+      1,
+      1,
+      7
+    ],
+    [
+      "nemo-toolkit-asr",
+      1,
+      3,
+      5
+    ],
+    [
+      "azureml-core",
+      1,
+      2,
+      5
+    ],
+    [
+      "exp-mitmproxy",
+      1,
+      1,
+      4
+    ],
+    [
+      "argostranslate",
+      1,
+      1,
+      1
+    ],
+    [
+      "multi-storage-client",
+      1,
+      1,
+      1
+    ]
+  ]
+}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -20,6 +20,27 @@ class Severity(Enum):
     @classmethod
     def from_str(cls, s: str) -> Severity:
         return cls(s.lower()) if s.lower() in cls._value2member_map_ else cls.MODERATE
+
+    @classmethod
+    def parse(cls, s: object) -> Severity | None:
+        """The severity a scanner stated, or None when it stated none.
+
+        "unknown", an empty value or anything unrecognized is None: such an
+        alert is stored as MODERATE with ``severity_known=False``, and nothing
+        may treat that placeholder as a measured severity.
+        """
+        word = str(s or "").strip().lower()
+        if word in cls._value2member_map_:
+            return cls(word)
+        return _SEVERITY_SYNONYMS.get(word)
+
+
+# Words scanners use for the same levels. "negligible" (Grype) is below low.
+_SEVERITY_SYNONYMS = {
+    "medium": Severity.MODERATE,
+    "informational": Severity.INFO,
+    "negligible": Severity.INFO,
+}
 
 
 class Verdict(Enum):
@@ -40,6 +61,82 @@ class FilterReason(Enum):
     LOW_EPSS = "low_epss"
     COMMUNITY_TEMPLATE = "community_template"
     IGNORED = "ignored"
+    # GitHub's own range leaves the version out; its OSV export lost that end.
+    OUTSIDE_RANGE = "outside_range"
+    # The advisory is about another product with a similar name.
+    WRONG_PACKAGE = "wrong_package"
+    # The package comes from git or a fork, and its code does not have the bug.
+    FIXED_IN_CODE = "fixed_in_code"
+
+
+@dataclass(frozen=True)
+class FixReading:
+    """What the code of a package says about the fix of an advisory (see ``forkcheck``)."""
+
+    verdict: str  # "has", "lacks" or "seems to lack"
+    fix: str  # the address of the commit that fixes it, or of what the fixed release changed
+    files: tuple[str, ...]
+    same_as: str = ""  # the release whose files they are, byte for byte
+    # When they are not: how many of the lines that the fix removes are there, of how many, and
+    # of the lines that it adds. Both are (0, 0) when the files are those of several releases.
+    removed: tuple[int, int] = (0, 0)
+    added: tuple[int, int] = (0, 0)
+
+    @property
+    def text(self) -> str:
+        """``its code lacks the fix: 6 of 6 lines that 1a2b3c4 removes are still in a/b.go``"""
+        n = len(self.files)
+        where = self.files[0]
+        if n > 1:
+            where += f" and {n - 1} more file{'' if n == 2 else 's'}"
+        lacks = f"its code {'lacks' if self.verdict == 'lacks' else 'seems to lack'} the fix"
+        if self.same_as or (self.removed, self.added) == ((0, 0), (0, 0)):
+            release = self.same_as or "releases without it"
+            if self.verdict == "has":
+                return f"its code does not have the bug: {where} {_are(n)} as in {release}"
+            return f"{lacks}: {where} {_are(n)} still as in {release}"
+
+        commit = self.fix.rpartition("/")[2][:7]
+
+        def found(lines: tuple[int, int], does: str, still: str = "") -> str:
+            of = f"{lines[0]} of {lines[1]} line{'' if lines[1] == 1 else 's'}"
+            return f"{of} that {commit} {does} {_are(lines[1])}{still} in {where}"
+
+        if self.verdict != "has" and self.removed[0]:
+            other = f", and {self.added[0]} of the {self.added[1]} that it adds"
+            shown = found(self.removed, "removes", " still")
+            return f"{lacks}: {shown}{other if self.added[1] else ''}"
+        other = f", and {self.removed[0]} of the {self.removed[1]} that it removes"
+        says = "its code has the fix" if self.verdict == "has" else lacks
+        return f"{says}: {found(self.added, 'adds')}{other if self.removed[1] else ''}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "fix": self.fix,
+            "files": list(self.files),
+            "same_as": self.same_as,
+            "removed_lines_found": list(self.removed),
+            "added_lines_found": list(self.added),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> FixReading | None:
+        """The reading in a saved scan, None when it has none."""
+        if raw is None:
+            return None
+        try:
+            removed, removes = raw["removed_lines_found"]
+            added, adds = raw["added_lines_found"]
+            files = tuple(str(file) for file in raw["files"])
+            found = ((int(removed), int(removes)), (int(added), int(adds)))
+            return cls(str(raw["verdict"]), str(raw["fix"]), files, str(raw["same_as"]), *found)
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("Invalid saved fix reading") from e
+
+
+def _are(n: int) -> str:
+    return "is" if n == 1 else "are"
 
 
 @dataclass
@@ -128,6 +225,9 @@ class ComponentEvidence:
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
+_WEB_URL = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+
+
 def strip_control(text: str) -> str:
     """``text`` without the control characters a terminal would interpret."""
     return _CONTROL.sub("", text)
@@ -159,6 +259,9 @@ class Vulnerability:
     # (npm audit: the fix for a transitive package is often a new version of
     # the direct dependency that pulls it in). Empty means this package.
     fix_package: str = ""
+    # npm audit's ``fixAvailable: true``: ``npm audit fix`` fixes it within the
+    # declared ranges, and npm names no version.
+    fix_in_range: bool = False
     # Which functions in the package are vulnerable (from advisory)
     vulnerable_functions: list[str] = field(default_factory=list)
     # Whether it's a direct or transitive dependency
@@ -171,6 +274,33 @@ class Vulnerability:
     # ranges and resolved lockfile candidates. Never infer an installed version.
     version_kind: str = "reported"
     advisory_range: str = ""
+    # OSV.dev flags this version, but GitHub's advisory ends its range below it ("< 6.0.0").
+    outside_range: str = ""
+    # What the advisory is really about, when that is not this package ("the Avro Java SDK").
+    wrong_package: str = ""
+    # The application this alert is about ("Magento Open Source 2.4.7") and the name its
+    # advisories use for it, when the project's lockfile does not hold that name.
+    application: str = ""
+    advisory_name: str = ""
+    # The advisory is about malicious code in the release (see ``malware``): never filtered.
+    malware: bool = False
+    # Every public release of the package is malware: it never was anything else.
+    every_release: bool = False
+    # What contradicts the report that this is malware (see ``malware.excuse`` and
+    # ``malware.question``): ``malware`` is False then, and the alert goes to REVIEW.
+    malware_doubt: str = ""
+    # Where the project takes it from ("git, github.com/pallets/jinja at d9de4bb215fd"), when
+    # that is not a registry: the alert compares the version number the lockfile gives.
+    locked_from: str = ""
+    # That is another repository than the one the registry names: a fork can have the fix, and
+    # keep the version number it started from, so the alert goes to REVIEW.
+    from_fork: bool = False
+    # What the code that it takes from there says about the advisory's fix, when it says something.
+    fix_reading: FixReading | None = None
+    # The package has no version number: that reading is the only reason for the alert.
+    by_code: bool = False
+    # The project's file that holds this version ("composer.lock"), for an alert from OSV.dev.
+    manifest: str = ""
     components: list[ComponentEvidence] = field(default_factory=list)
     component_notes: list[str] = field(default_factory=list)
     component_resolution_complete: bool = False
@@ -187,6 +317,12 @@ class Vulnerability:
     # Other identifiers of the same advisory (``CVE-...`` for a GHSA or PYSEC id).
     # KEV lists CVE ids only, and uv audit and pip-audit put the CVE here.
     aliases: list[str] = field(default_factory=list)
+    # How far a reachability scanner (govulncheck) traced the vulnerable code
+    # into the program: "called", "imported" (no call found), "required"
+    # (nothing imports its vulnerable packages), or "" when it did not check.
+    # It replaces depquiet's own import analysis for this finding.
+    reported_reach: str = ""
+    reported_reach_note: str = ""
 
     def __post_init__(self) -> None:
         # Scanner reports are text from outside: an escape sequence in a title
@@ -196,6 +332,10 @@ class Vulnerability:
             if isinstance(value, str):
                 setattr(self, name, strip_control(value))
         self.aliases = [strip_control(a) if isinstance(a, str) else a for a in self.aliases]
+        # Reports become links in HTML, Markdown and SARIF: only a web address
+        # is kept, never javascript: or data: from a crafted report.
+        if not isinstance(self.url, str) or not _WEB_URL.fullmatch(self.url):
+            self.url = ""
 
     @property
     def severity_label(self) -> str:
@@ -215,6 +355,16 @@ class Vulnerability:
     @property
     def key(self) -> str:
         return f"{self.cve}:{self.package}"
+
+    @property
+    def origin(self) -> str:
+        """``from git, github.com/me/lib at 0123abc: its code lacks the fix: ...``, or ""."""
+        if not self.locked_from:
+            return ""
+        said = self.fix_reading.text if self.fix_reading else ""
+        if self.from_fork and not said:
+            said = "a fork, which may have the fix"
+        return f"from {self.locked_from}: {said}" if said else f"from {self.locked_from}"
 
     @property
     def fix_label(self) -> str:
@@ -320,16 +470,96 @@ class TriageResult:
     dependency_type: str = ""
     # For transitive packages: the direct dependencies that pull them in.
     introduced_by: list[str] = field(default_factory=list)
+    # The project's own packages (workspace members) that pull it in, kept out
+    # of ``introduced_by``: langflow's "via cleanlab-tlm, langflow-base, lfx and
+    # 28 more" was one third-party package and 30 of langflow's own.
+    own_parents: list[str] = field(default_factory=list)
     evidence: DependencyEvidence = field(default_factory=DependencyEvidence)
     decision_trace: list[DecisionChange] = field(default_factory=list)
     # depquiet.fixcheck.FixCheck when --check-fixes asked the resolver.
     fix_check: Any = None
+    # depquiet.fixevidence.FixEvidence when --fix-evidence read the fix commit.
+    fix_evidence: Any = None
+    # "3.11.5" when uv.lock holds this vulnerable copy only for Pythons below
+    # that version (a lock forked by Python version; see depquiet.pyscope).
+    python_scope: str = ""
 
     @property
     def reason_summary(self) -> str:
         if not self.reasons:
             return "no automatic filter matched; product impact unverified"
         return ", ".join(r.value.replace("_", " ") for r in self.reasons)
+
+
+def package_key(name: str, ecosystem: str) -> tuple[str, str]:
+    """How a package is counted: PyPI's names are the same with ``_``, ``.`` or ``-``."""
+    name = name.lower()
+    return ecosystem, re.sub(r"[-_.]+", "-", name) if ecosystem == "PyPI" else name
+
+
+@dataclass(frozen=True)
+class NotChecked:
+    """A locked package that an advisory may be about, with no version number to compare."""
+
+    package: str
+    version: str  # what the lockfile gives instead: "dev-main", or the release a fork replaces
+    ecosystem: str
+    lockfile: str
+    why: str
+    advisories: tuple[str, ...] = ()
+    severity: str = ""  # the worst of those advisories
+    fork: str = ""  # go.mod: the module that is built instead of ``package``
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """The locked package, as in ``ScanResult.packages``: go.sum locks the fork."""
+        return package_key(self.fork or self.package, self.ecosystem)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "advisories": list(self.advisories)}
+
+    def text(self, shown: int = 3) -> str:
+        return f"{self.why} {first_items(list(self.advisories), shown)}".strip()
+
+    def links(self) -> dict[str, str]:
+        """Each advisory and the page that describes it."""
+        return {one: advisory_url(one) for one in self.advisories}
+
+
+def advisory_url(advisory: str) -> str:
+    """The page that describes an advisory."""
+    if advisory.startswith("GHSA-"):
+        return f"https://github.com/advisories/{advisory}"
+    return f"https://osv.dev/vulnerability/{advisory}"
+
+
+@dataclass(frozen=True)
+class CheckedInCode:
+    """A locked package with no version number to compare, whose code does not have the bug of
+    some advisories."""
+
+    package: str
+    version: str  # as in ``NotChecked``
+    ecosystem: str
+    lockfile: str
+    source: str  # "the fork github.com/me/circl v0.0.0-20230904120000-0123456789ab"
+    readings: tuple[tuple[str, FixReading], ...]  # by the advisory's id
+
+    def text(self, shown: int = 3) -> str:
+        n = len(self.readings)
+        of = "the bug of 1 advisory" if n == 1 else f"the bugs of {n} advisories"
+        ids = first_items([one for one, _ in self.readings], shown)
+        return f"{self.source} does not have {of}: {ids}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "package": self.package,
+            "version": self.version,
+            "ecosystem": self.ecosystem,
+            "lockfile": self.lockfile,
+            "source": self.source,
+            "advisories": [{"id": one, **reading.to_dict()} for one, reading in self.readings],
+        }
 
 
 @dataclass
@@ -344,6 +574,9 @@ class ScanResult:
     # result must never read as "no vulnerabilities" in that case.
     scanned: bool = True
     note: str = ""
+    # Something in the project was left out, and ``note`` names it: an empty report is not
+    # "no vulnerabilities found" either.
+    partial: bool = False
     project_id: str = ""
     # Advisories whose CVE id could not be looked up (network failure). EPSS
     # and KEV are keyed by CVE, so those advisories went unchecked.
@@ -351,10 +584,54 @@ class ScanResult:
     # CVEs whose EPSS score could not be fetched (network failure or an
     # unreadable answer): the report is not ordered by their score.
     epss_lookups_failed: int = 0
+    # True once the scan was matched against the CISA KEV catalog. Without it,
+    # "not on KEV" is unknown, not a finding.
+    kev_checked: bool = False
+    # What produced the alerts when the package manager's name would misstate it:
+    # "pypi" when depquiet looked the pins up on PyPI itself, without pip-audit.
+    source: str = ""
+    # Every locked package this scan looked at, as (ecosystem, name), and the ones with an
+    # alert. Empty when the input does not say (a piped npm, Trivy or SARIF report).
+    packages: set[tuple[str, str]] = field(default_factory=set)
+    alerted: set[tuple[str, str]] = field(default_factory=set)
+    not_checked: list[NotChecked] = field(default_factory=list)
+    checked_in_code: list[CheckedInCode] = field(default_factory=list)
+
+    @property
+    def counts(self) -> dict[str, int] | None:
+        """How many of the locked packages have alerts, have none, and could not be compared.
+
+        One at a branch can have an alert and lack other fixes too: it is in both counts.
+        """
+        if not self.packages:
+            return None
+        left = {one.key for one in self.not_checked}
+        return {
+            "locked": len(self.packages | left),
+            "with_alerts": len(self.packages & self.alerted),
+            "without_alerts": len(self.packages - self.alerted - left),
+            "not_checked": len(left),
+        }
+
+    @property
+    def counts_text(self) -> str:
+        """``412 locked packages: 5 with alerts, 404 without, 3 not checked``, or ""."""
+        if (n := self.counts) is None:
+            return ""
+        return (
+            f"{n['locked']} locked package{'' if n['locked'] == 1 else 's'}: "
+            f"{n['with_alerts']} with alerts, {n['without_alerts']} without, "
+            f"{n['not_checked']} not checked"
+        )
 
     @property
     def action(self) -> list[TriageResult]:
         return [r for r in self.results if r.verdict == Verdict.ACTION]
+
+    @property
+    def malware(self) -> list[TriageResult]:
+        """The ACTION alerts about malicious code, which every report puts first."""
+        return [r for r in self.action if r.vuln.malware]
 
     @property
     def review(self) -> list[TriageResult]:
@@ -370,21 +647,34 @@ class ScanResult:
 
 
 def version_key(version: str) -> tuple[Any, ...]:
-    """Order release numbers well enough to compare fixes (4.2.1 > 4.0.9)."""
+    """Order release numbers well enough to compare fixes (4.2.1 > 4.0.9).
+
+    Trailing zeros don't count: Poetry locks soupsieve "2.10" while the
+    advisory's fix says "2.10.0", and both are the same release. Magento's 2.4.7-p10
+    comes after 2.4.7-p9.
+    """
     parts: list[Any] = []
     for piece in re.split(r"[.+-]", version):
-        parts.append((0, int(piece)) if piece.isdigit() else (1, piece))
+        numbered = re.fullmatch(r"([A-Za-z]+)(\d+)", piece)
+        if piece.isdigit():
+            parts.append((0, int(piece)))
+        else:
+            parts.append((1, numbered[1], int(numbered[2])) if numbered else (1, piece))
+    while len(parts) > 1 and parts[-1] == (0, 0):
+        parts.pop()
     return tuple(parts)
 
 
 _PRERELEASE = re.compile(
     r"(?i)\d\.?(?:a|b|c|rc|alpha|beta|pre|preview|dev)\.?\d*(?:$|[.+-])"  # PEP 440
-    r"|-[0-9a-z]"  # semver: 2.0.0-beta.1
+    r"|-(?!(?:p|pl|patch)\d+$)[0-9a-z]"  # semver: 2.0.0-beta.1; not Composer's 2.4.7-p8
 )
 
 
 def is_prerelease(version: str) -> bool:
     """True for alpha, beta, rc and dev versions (``26.10.0rc1``, ``2.0.0-beta.1``).
+
+    ``2.4.7-p8`` is Composer's name for the eighth patch *after* 2.4.7: a normal release.
 
     Advisories sometimes list only a release candidate as the fix; the
     report has to say so, since most projects never install one by accident.
